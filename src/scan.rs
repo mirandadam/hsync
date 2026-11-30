@@ -21,12 +21,12 @@ use walkdir::WalkDir;
 type DestinationMap = HashMap<PathBuf, (i64, u64)>;
 
 /// Runs the parallel scan phase, populating the database with file states.
-/// Returns the number of files pending transfer.
+/// Returns the number of files pending transfer and the number of source entries that could not be read.
 pub fn run_scan(
     source_dir: &PathBuf,
     dest_dir: &PathBuf,
     db: &Arc<Mutex<Database>>,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let multi_progress = MultiProgress::new();
 
     // Create progress bars for source and destination scans
@@ -65,7 +65,7 @@ pub fn run_scan(
         format_bytes(dest_total_size)
     ));
 
-    let (source_map, source_total_size) = source_handle.join().unwrap()?;
+    let (source_map, source_total_size, source_errors) = source_handle.join().unwrap()?;
     source_pb.finish_with_message(format!(
         "{} files found ({})",
         source_map.len(),
@@ -80,15 +80,16 @@ pub fn run_scan(
     let summary_pb = multi_progress.add(ProgressBar::new_spinner());
     summary_pb.set_style(ProgressStyle::default_spinner().template("{msg}").unwrap());
     summary_pb.finish_with_message(format!(
-        "Scan complete: {} source files ({}), {} destination files ({}), {} to transfer",
+        "Scan complete: {} source files ({}), {} destination files ({}), {} to transfer, {} source scan errors",
         source_map.len(),
         format_bytes(source_total_size),
         dest_map.len(),
         format_bytes(dest_total_size),
-        pending
+        pending,
+        source_errors
     ));
 
-    Ok(pending)
+    Ok((pending, source_errors))
 }
 
 /// Source file metadata: (mtime, atime, size, permissions)
@@ -145,15 +146,21 @@ fn scan_destination(dest_dir: &PathBuf, pb: &ProgressBar) -> Result<(Destination
 
 /// Scans source directory and returns a map of relative paths to file metadata
 /// along with the total size of all scanned files.
-fn scan_source(source_dir: &PathBuf, pb: &ProgressBar) -> Result<(SourceMap, u64)> {
+fn scan_source(source_dir: &PathBuf, pb: &ProgressBar) -> Result<(SourceMap, u64, u64)> {
     let mut source_map = HashMap::new();
+    let mut errors = 0u64;
     let mut count = 0u64;
     let mut total_size = 0u64;
 
     for entry in WalkDir::new(source_dir) {
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) if is_not_found(e.io_error()) => continue, // vanished during the scan
+            Err(e) => {
+                eprintln!("Scan error: {}", e);
+                errors += 1;
+                continue;
+            }
         };
 
         if entry.file_type().is_dir() {
@@ -168,7 +175,12 @@ fn scan_source(source_dir: &PathBuf, pb: &ProgressBar) -> Result<(SourceMap, u64
 
         let metadata = match fs::metadata(source_path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(e) if is_not_found(Some(&e)) => continue,
+            Err(e) => {
+                eprintln!("Scan error: {:?}: {}", source_path, e);
+                errors += 1;
+                continue;
+            }
         };
 
         let mtime = FileTime::from_last_modification_time(&metadata).unix_seconds();
@@ -198,7 +210,11 @@ fn scan_source(source_dir: &PathBuf, pb: &ProgressBar) -> Result<(SourceMap, u64
         count,
         format_bytes(total_size)
     ));
-    Ok((source_map, total_size))
+    Ok((source_map, total_size, errors))
+}
+
+fn is_not_found(e: Option<&std::io::Error>) -> bool {
+    e.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Compares source and destination maps, populates the database.
@@ -262,7 +278,7 @@ mod tests {
         let dest = tempfile::tempdir()?;
         let db = Arc::new(Mutex::new(Database::new(":memory:")?));
 
-        let pending = run_scan(
+        let (pending, _) = run_scan(
             &source.path().to_path_buf(),
             &dest.path().to_path_buf(),
             &db,
@@ -283,7 +299,7 @@ mod tests {
 
         let db = Arc::new(Mutex::new(Database::new(":memory:")?));
 
-        let pending = run_scan(
+        let (pending, _) = run_scan(
             &source.path().to_path_buf(),
             &dest.path().to_path_buf(),
             &db,
@@ -315,7 +331,7 @@ mod tests {
 
         let db = Arc::new(Mutex::new(Database::new(":memory:")?));
 
-        let pending = run_scan(
+        let (pending, _) = run_scan(
             &source.path().to_path_buf(),
             &dest.path().to_path_buf(),
             &db,

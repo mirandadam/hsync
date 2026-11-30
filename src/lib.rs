@@ -86,6 +86,9 @@ pub fn run(args: Args) -> Result<()> {
     let db = Arc::new(Mutex::new(Database::new(&args.db)?));
     let logger = Arc::new(Logger::new(&args.log));
 
+    // Source scan errors of this run; None when no scan ran (cleanup needs a clean scan)
+    let mut scan_errors: Option<u64> = None;
+
     // Determine mode: resume from backlog or perform fresh scan
     let should_scan = if args.rescan {
         println!("Forcing full rescan...");
@@ -105,7 +108,8 @@ pub fn run(args: Args) -> Result<()> {
 
     if should_scan {
         println!("Scanning source and destination directories...");
-        let pending = run_scan(&args.source, &args.dest, &db)?;
+        let (pending, errors) = run_scan(&args.source, &args.dest, &db)?;
+        scan_errors = Some(errors);
 
         if pending == 0 {
             println!("All files are already synced.");
@@ -119,7 +123,7 @@ pub fn run(args: Args) -> Result<()> {
                     hash_algo: args.checksum,
                     block_size,
                 };
-                run_cleanup(&config, &logger)?;
+                run_cleanup(&config, &logger, scan_errors)?;
             }
             println!("Sync completed.");
             return Ok(());
@@ -223,7 +227,7 @@ pub fn run(args: Args) -> Result<()> {
     }
 
     if args.delete_extras {
-        run_cleanup(&config, &logger)?;
+        run_cleanup(&config, &logger, scan_errors)?;
     }
 
     println!("Sync completed.");

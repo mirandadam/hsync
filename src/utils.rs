@@ -66,6 +66,7 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct Logger {
     file_path: String,
 }

@@ -136,8 +136,8 @@ pub fn run_producer(
     let (pending_files, total_pending_bytes) = {
         let db_guard = db.lock().unwrap();
         (
-            db_guard.get_pending_files()?,
-            db_guard.pending_total_bytes()?,
+            db_guard.pending_files()?,
+            db_guard.pending()?.1,
         )
     };
 
@@ -375,7 +375,7 @@ mod tests {
                 tx.send(m).unwrap();
             }
             drop(tx);
-            let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+            let db = Arc::new(Mutex::new(Database::open(":memory:").unwrap()));
             let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
             run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
             assert_eq!(fs::read_to_string(&dest).unwrap(), "old", "{}: previous file replaced", case);
@@ -395,7 +395,7 @@ mod tests {
         tx.send(Msg::Data(b"second".to_vec())).unwrap();
         tx.send(Msg::End("hash".into())).unwrap();
         drop(tx);
-        let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+        let db = Arc::new(Mutex::new(Database::open(":memory:").unwrap()));
         let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
         run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "first second");

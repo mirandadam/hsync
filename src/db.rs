@@ -1,68 +1,35 @@
-use rusqlite::{params, Connection, Result};
+//! SQLite state: one row per source file, plus one row describing the sync (roots, last scan).
+use anyhow::{bail, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
-
-/// File sync status in the database
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileStatus {
-    Pending, // Needs to be transferred
-    Synced,  // Already transferred or confirmed in-sync
-}
-
-impl FileStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            FileStatus::Pending => "pending",
-            FileStatus::Synced => "synced",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "synced" => FileStatus::Synced,
-            _ => FileStatus::Pending,
-        }
-    }
-}
-
-/// Represents a file record from the database
-#[derive(Debug, Clone)]
-pub struct FileRecord {
-    pub source_path: String,
-    pub dest_path: String,
-    pub modified_date: i64,
-    pub size: u64,
-    pub status: FileStatus,
-    pub atime: i64,
-    pub ctime: i64,
-    pub permissions: u32,
-    pub hash: Option<String>,
-}
+use std::time::Duration;
 
 pub struct Database {
-    conn: Connection,
+    pub conn: Connection,
+}
+
+/// A file to transfer, as stored in the backlog
+pub struct PendingFile {
+    pub source_path: String,
+    pub dest_path: String,
+}
+
+/// The sync row: roots and the outcome of the last completed scan
+pub struct SyncInfo {
+    pub source_root: String,
+    pub dest_root: String,
+    pub scan_completed_at: Option<i64>,
+    pub scan_errors: i64,
 }
 
 impl Database {
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
+    /// Opens (creating if needed) and migrates the database. WAL lets other processes read it
+    /// while a run writes; the busy timeout covers their short read locks.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = Connection::open(path)?;
-        Self::init(&conn)?;
-        Ok(Self { conn })
-    }
-
-    /// Begin a transaction for batch operations
-    pub fn begin_transaction(&self) -> Result<()> {
-        self.conn.execute("BEGIN TRANSACTION", [])?;
-        Ok(())
-    }
-
-    /// Commit the current transaction
-    pub fn commit_transaction(&self) -> Result<()> {
-        self.conn.execute("COMMIT", [])?;
-        Ok(())
-    }
-
-    fn init(conn: &Connection) -> Result<()> {
-        conn.execute(
+        conn.busy_timeout(Duration::from_secs(60))?;
+        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS files (
                 source_path TEXT PRIMARY KEY,
                 dest_path TEXT NOT NULL,
@@ -73,150 +40,163 @@ impl Database {
                 hash TEXT,
                 size INTEGER,
                 status TEXT NOT NULL DEFAULT 'pending'
-            )",
-            [],
+            );
+            CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+            CREATE TABLE IF NOT EXISTS sync (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                source_root TEXT NOT NULL,
+                dest_root TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                scan_completed_at INTEGER,
+                scan_errors INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
-        // Index on status for efficient pending queries (count, sum, list)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_files_status ON files(status)",
-            [],
+        // Databases of earlier versions lack this column
+        if !has_last_error(&conn)? {
+            conn.execute_batch("ALTER TABLE files ADD COLUMN last_error TEXT")?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Opens without writing anything, for --status; works on databases of earlier versions.
+    pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(60))?;
+        Ok(Self { conn })
+    }
+
+    /// Binds the database to its roots. A database of an earlier version (no sync row) is
+    /// accepted only if every recorded path lies under the given roots.
+    pub fn check_roots(&self, source_root: &str, dest_root: &str) -> Result<()> {
+        if let Some(info) = self.sync_info()? {
+            if info.source_root != source_root || info.dest_root != dest_root {
+                bail!(
+                    "Database belongs to another sync: stored {} -> {}, given {} -> {}",
+                    info.source_root,
+                    info.dest_root,
+                    source_root,
+                    dest_root
+                );
+            }
+            return Ok(());
+        }
+        let outside: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM files
+             WHERE substr(source_path, 1, length(?1) + 1) <> ?1 || '/'
+                OR substr(dest_path, 1, length(?2) + 1) <> ?2 || '/'",
+            params![source_root, dest_root],
+            |r| r.get(0),
+        )?;
+        if outside > 0 {
+            bail!("Database has {} records outside {} -> {}", outside, source_root, dest_root);
+        }
+        self.conn.execute(
+            "INSERT INTO sync (id, source_root, dest_root, created_at) VALUES (1, ?1, ?2, unixepoch())",
+            params![source_root, dest_root],
         )?;
         Ok(())
     }
 
-    /// Insert or update a file record, preserving hash if file hasn't changed
-    pub fn upsert_file(
-        &self,
-        source_path: &str,
-        dest_path: &str,
-        created: i64,
-        changed: i64,
-        modified: i64,
-        permissions: u32,
-        size: u64,
-        status: FileStatus,
-    ) -> Result<()> {
-        // Check if file exists with same mtime and size - if so, preserve hash
-        let existing_hash: Option<String> = self
+    /// The sync row, if any (None also for a read-only database of an earlier version)
+    pub fn sync_info(&self) -> Result<Option<SyncInfo>> {
+        let has_table: bool = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sync'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_table {
+            return Ok(None);
+        }
+        Ok(self
             .conn
             .query_row(
-                "SELECT hash FROM files WHERE source_path = ?1 AND modified_date = ?2 AND size = ?3",
-                params![source_path, modified, size],
-                |row| row.get(0),
+                "SELECT source_root, dest_root, scan_completed_at, scan_errors FROM sync",
+                [],
+                |r| {
+                    Ok(SyncInfo {
+                        source_root: r.get(0)?,
+                        dest_root: r.get(1)?,
+                        scan_completed_at: r.get(2)?,
+                        scan_errors: r.get(3)?,
+                    })
+                },
             )
-            .ok()
-            .flatten();
-
-        self.conn.execute(
-            "INSERT OR REPLACE INTO files (
-                source_path, dest_path, created_date, changed_date, modified_date,
-                permissions, hash, size, status
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                source_path,
-                dest_path,
-                created,
-                changed,
-                modified,
-                permissions,
-                existing_hash,
-                size,
-                status.as_str()
-            ],
-        )?;
-        Ok(())
+            .optional()?)
     }
 
-    /// Mark a file as synced and store its hash
+    /// Files and bytes per status
+    pub fn counts(&self) -> Result<Vec<(String, u64, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT status, COUNT(*), TOTAL(size) FROM files GROUP BY status ORDER BY status",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, f64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Number and total bytes of pending files
+    pub fn pending(&self) -> Result<(u64, u64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), TOTAL(size) FROM files WHERE status = 'pending'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, f64>(1)? as u64)),
+        )?)
+    }
+
+    pub fn pending_files(&self) -> Result<Vec<PendingFile>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source_path, dest_path FROM files WHERE status = 'pending'")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingFile { source_path: r.get(0)?, dest_path: r.get(1)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Failed files with their errors (none in a database of an earlier version)
+    pub fn failed_files(&self) -> Result<Vec<(String, Option<String>)>> {
+        if !has_last_error(&self.conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT source_path, last_error FROM files WHERE status = 'failed' ORDER BY source_path",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mark_synced(&self, source_path: &str, hash: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE files SET status = 'synced', hash = ?2 WHERE source_path = ?1",
+            "UPDATE files SET status = 'synced', hash = ?2, last_error = NULL WHERE source_path = ?1",
             params![source_path, hash],
         )?;
         Ok(())
     }
 
-    /// Get count of pending files in the backlog
-    pub fn pending_count(&self) -> Result<u64> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE status = 'pending'",
-            [],
-            |row| row.get(0),
+    pub fn mark_failed(&self, source_path: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE files SET status = 'failed', last_error = ?2 WHERE source_path = ?1",
+            params![source_path, error],
         )?;
-        Ok(count as u64)
-    }
-
-    /// Get total bytes of all pending files in the backlog
-    pub fn pending_total_bytes(&self) -> Result<u64> {
-        let total: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM files WHERE status = 'pending'",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(total as u64)
-    }
-
-    /// Get all pending files (the backlog)
-    pub fn get_pending_files(&self) -> Result<Vec<FileRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT source_path, dest_path, modified_date, size, status,
-                    changed_date, created_date, permissions, hash
-             FROM files WHERE status = 'pending'",
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok(FileRecord {
-                source_path: row.get(0)?,
-                dest_path: row.get(1)?,
-                modified_date: row.get(2)?,
-                size: row.get::<_, i64>(3)? as u64,
-                status: FileStatus::from_str(&row.get::<_, String>(4)?),
-                ctime: row.get(5)?,
-                atime: row.get(6)?,
-                permissions: row.get(7)?,
-                hash: row.get(8)?,
-            })
-        })?;
-
-        let mut files = Vec::new();
-        for row in rows {
-            files.push(row?);
-        }
-        Ok(files)
-    }
-
-    /// Check if database has any records
-    pub fn has_records(&self) -> Result<bool> {
-        let count: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))?;
-        Ok(count > 0)
-    }
-
-    /// Remove files from DB that are no longer in source (for cleanup phase)
-    pub fn get_all_dest_paths(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT dest_path FROM files")?;
-        let rows = stmt.query_map([], |row| row.get(0))?;
-
-        let mut paths = Vec::new();
-        for row in rows {
-            paths.push(row?);
-        }
-        Ok(paths)
+        Ok(())
     }
 
     pub fn get_file_hash(&self, source_path: &str) -> Result<Option<String>> {
-        let mut stmt = self
+        Ok(self
             .conn
-            .prepare("SELECT hash FROM files WHERE source_path = ?1")?;
-        let mut rows = stmt.query(params![source_path])?;
-
-        if let Some(row) = rows.next()? {
-            Ok(row.get(0)?)
-        } else {
-            Ok(None)
-        }
+            .query_row("SELECT hash FROM files WHERE source_path = ?1", [source_path], |r| r.get(0))
+            .optional()?
+            .flatten())
     }
+}
+
+fn has_last_error(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'last_error'",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -224,193 +204,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_db_init_and_ops() -> Result<()> {
-        let db = Database::new(":memory:")?;
-
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            300,
-            0o644,
-            1024,
-            FileStatus::Pending,
+    fn test_migrates_old_database_and_binds_roots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.db");
+        // Schema and data as written by the earlier version
+        let old = Connection::open(&path)?;
+        old.execute_batch(
+            "CREATE TABLE files (source_path TEXT PRIMARY KEY, dest_path TEXT NOT NULL,
+                created_date INTEGER, changed_date INTEGER, modified_date INTEGER,
+                permissions INTEGER, hash TEXT, size INTEGER, status TEXT NOT NULL DEFAULT 'pending');
+             INSERT INTO files VALUES ('/src/a.bin', '/dst/a.bin', 1, 2, 2, 420, 'cafe', 10, 'synced');
+             INSERT INTO files VALUES ('/src/gone.pdf', '/dst/gone.pdf', 1, 2, 2, 420, NULL, 7, 'pending');",
         )?;
+        drop(old);
 
-        assert_eq!(db.pending_count()?, 1);
-
-        // Mark as synced
-        db.mark_synced("/src/file1", "abc123hash")?;
-
-        assert_eq!(db.pending_count()?, 0);
-
-        let hash = db.get_file_hash("/src/file1")?;
-        assert_eq!(hash, Some("abc123hash".to_string()));
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_hash_preservation() -> Result<()> {
-        let db = Database::new(":memory:")?;
-
-        // Insert file and mark synced with hash
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            300,
-            0o644,
-            1024,
-            FileStatus::Pending,
-        )?;
-        db.mark_synced("/src/file1", "originalhash")?;
-
-        // Re-upsert with same mtime and size - hash should be preserved
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            300, // Same mtime
-            0o644,
-            1024, // Same size
-            FileStatus::Synced,
-        )?;
-
-        let hash = db.get_file_hash("/src/file1")?;
-        assert_eq!(hash, Some("originalhash".to_string()));
-
-        // Re-upsert with different mtime - hash should be cleared
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            400, // Different mtime
-            0o644,
-            1024,
-            FileStatus::Pending,
-        )?;
-
-        let hash = db.get_file_hash("/src/file1")?;
-        assert_eq!(hash, None);
-
-        // Re-insert and mark synced again
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            400,
-            0o644,
-            1024,
-            FileStatus::Pending,
-        )?;
-        db.mark_synced("/src/file1", "newhash")?;
-
-        // Re-upsert with different size - hash should be cleared
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            400, // Same mtime
-            0o644,
-            2048, // Different size
-            FileStatus::Pending,
-        )?;
-
-        let hash = db.get_file_hash("/src/file1")?;
-        assert_eq!(hash, None);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_get_pending_files() -> Result<()> {
-        let db = Database::new(":memory:")?;
-
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            300,
-            0o644,
-            1024,
-            FileStatus::Pending,
-        )?;
-        db.upsert_file(
-            "/src/file2",
-            "/dest/file2",
-            100,
-            200,
-            300,
-            0o644,
-            2048,
-            FileStatus::Synced,
-        )?;
-        db.upsert_file(
-            "/src/file3",
-            "/dest/file3",
-            100,
-            200,
-            300,
-            0o644,
-            512,
-            FileStatus::Pending,
-        )?;
-
-        let pending = db.get_pending_files()?;
-        assert_eq!(pending.len(), 2);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_pending_total_bytes() -> Result<()> {
-        let db = Database::new(":memory:")?;
-
-        // Empty database should return 0
-        assert_eq!(db.pending_total_bytes()?, 0);
-
-        db.upsert_file(
-            "/src/file1",
-            "/dest/file1",
-            100,
-            200,
-            300,
-            0o644,
-            1024,
-            FileStatus::Pending,
-        )?;
-        db.upsert_file(
-            "/src/file2",
-            "/dest/file2",
-            100,
-            200,
-            300,
-            0o644,
-            2048,
-            FileStatus::Synced, // Should not be counted
-        )?;
-        db.upsert_file(
-            "/src/file3",
-            "/dest/file3",
-            100,
-            200,
-            300,
-            0o644,
-            512,
-            FileStatus::Pending,
-        )?;
-
-        // Only pending files: 1024 + 512 = 1536
-        assert_eq!(db.pending_total_bytes()?, 1536);
-
+        let db = Database::open(&path)?;
+        // Roots that do not contain the records are refused, at a path-component boundary
+        assert!(db.check_roots("/sr", "/dst").is_err());
+        assert!(db.check_roots("/src", "/ds").is_err());
+        assert!(db.sync_info()?.is_none());
+        db.check_roots("/src", "/dst")?;
+        assert_eq!(db.get_file_hash("/src/a.bin")?.as_deref(), Some("cafe"));
+        assert_eq!(db.pending()?, (1, 7));
+        // Once bound, other roots are refused
+        let err = db.check_roots("/other", "/dst").unwrap_err().to_string();
+        assert!(err.contains("stored /src -> /dst"), "{}", err);
+        db.mark_failed("/src/gone.pdf", "not found")?;
+        assert_eq!(
+            db.failed_files()?,
+            vec![("/src/gone.pdf".to_string(), Some("not found".to_string()))]
+        );
         Ok(())
     }
 }

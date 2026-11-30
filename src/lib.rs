@@ -53,6 +53,10 @@ pub struct Args {
     #[arg(long)]
     pub rescan: bool,
 
+    /// Accept a source with fewer than half the files the database knows
+    #[arg(long)]
+    pub accept_source_shrink: bool,
+
     /// Block size for file transfer (e.g., 1M, 512K)
     #[arg(long, default_value = "5M")]
     pub block_size: String,
@@ -70,7 +74,10 @@ pub struct Args {
     pub retry_interval_seconds: u64,
 }
 
-pub fn run(args: Args) -> Result<()> {
+pub fn run(mut args: Args) -> Result<()> {
+    // Roots are stored in the database and prefixed to every path: absolute, no trailing slash
+    args.source = std::path::absolute(&args.source)?.components().collect();
+    args.dest = std::path::absolute(&args.dest)?.components().collect();
     // Parse bandwidth limit if provided
     let bw_limit = args
         .bwlimit
@@ -83,7 +90,9 @@ pub fn run(args: Args) -> Result<()> {
 
     let queue_capacity = args.queue_capacity;
 
-    let db = Arc::new(Mutex::new(Database::new(&args.db)?));
+    let db = Database::open(&args.db)?;
+    db.check_roots(path_str(&args.source)?, path_str(&args.dest)?)?;
+    let db = Arc::new(Mutex::new(db));
     let logger = Arc::new(Logger::new(&args.log));
 
     // Source scan errors of this run; None when no scan ran (cleanup needs a clean scan)
@@ -94,10 +103,7 @@ pub fn run(args: Args) -> Result<()> {
         println!("Forcing full rescan...");
         true
     } else {
-        let pending_count = {
-            let db_guard = db.lock().unwrap();
-            db_guard.pending_count()?
-        };
+        let pending_count = db.lock().unwrap().pending()?.0;
         if pending_count > 0 {
             println!("Resuming: {} files pending transfer.", pending_count);
             false
@@ -108,8 +114,14 @@ pub fn run(args: Args) -> Result<()> {
 
     if should_scan {
         println!("Scanning source and destination directories...");
-        let (pending, errors) = run_scan(&args.source, &args.dest, &db)?;
-        scan_errors = Some(errors);
+        let outcome = {
+            let db_guard = db.lock().unwrap();
+            let outcome = run_scan(&args.source, &args.dest, &db_guard, &logger, args.accept_source_shrink)?;
+            db_guard.conn.execute_batch("COMMIT")?;
+            outcome
+        };
+        let pending = outcome.pending;
+        scan_errors = Some(outcome.errors);
 
         if pending == 0 {
             println!("All files are already synced.");
@@ -150,10 +162,7 @@ pub fn run(args: Args) -> Result<()> {
 
     for attempt in 1..=args.retry_attempts {
         // Check if there are still pending files
-        let pending_count = {
-            let db_guard = db.lock().unwrap();
-            db_guard.pending_count()?
-        };
+        let pending_count = db.lock().unwrap().pending()?.0;
 
         if pending_count == 0 {
             // All files transferred successfully
@@ -217,10 +226,7 @@ pub fn run(args: Args) -> Result<()> {
 
     // Check if retries were exhausted with an error
     if let Some(e) = last_error {
-        let pending_count = {
-            let db_guard = db.lock().unwrap();
-            db_guard.pending_count()?
-        };
+        let pending_count = db.lock().unwrap().pending()?.0;
         if pending_count > 0 {
             let msg = format!(
                 "Transfer failed after {} attempts: {}",
@@ -238,4 +244,9 @@ pub fn run(args: Args) -> Result<()> {
 
     println!("Sync completed.");
     Ok(())
+}
+
+fn path_str(path: &std::path::Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("Path is not valid UTF-8: {:?}", path))
 }

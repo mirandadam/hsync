@@ -1,59 +1,25 @@
-// Benchmark for hash algorithm throughput.
+// Throughput of the supported hash algorithms, through the same hasher the transfer uses.
 // Run with: cargo bench
-
-use blake2::{Blake2b512, Digest};
+use clap::ValueEnum;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use md5::Md5;
-use sha1::Sha1;
-use sha2::Sha256;
+use hsync::pipeline::{create_hasher, HashAlgorithm};
 
 fn bench_hashing(c: &mut Criterion) {
-    // Test sizes: 1KiB, 64KiB, 1MiB, 5MiB (default block size)
-    let sizes: [(usize, &str); 4] = [
-        (1024, "1KiB"),
-        (64 * 1024, "64KiB"),
-        (1024 * 1024, "1MiB"),
-        (5 * 1024 * 1024, "5MiB"),
-    ];
-
     let mut group = c.benchmark_group("hash_throughput");
-
-    for (size, label) in sizes {
+    // Sizes from 1 KiB to the default block size (5 MiB)
+    for (size, label) in [(1024, "1KiB"), (64 * 1024, "64KiB"), (1024 * 1024, "1MiB"), (5 * 1024 * 1024, "5MiB")] {
         let data = vec![0u8; size];
-
         group.throughput(Throughput::Bytes(size as u64));
-
-        group.bench_with_input(BenchmarkId::new("md5", label), &data, |b, data| {
-            b.iter(|| {
-                let mut hasher = Md5::new();
-                hasher.update(data);
-                hasher.finalize()
-            })
-        });
-
-        group.bench_with_input(BenchmarkId::new("sha1", label), &data, |b, data| {
-            b.iter(|| {
-                let mut hasher = Sha1::new();
-                hasher.update(data);
-                hasher.finalize()
-            })
-        });
-
-        group.bench_with_input(BenchmarkId::new("sha256", label), &data, |b, data| {
-            b.iter(|| {
-                let mut hasher = Sha256::new();
-                hasher.update(data);
-                hasher.finalize()
-            })
-        });
-
-        group.bench_with_input(BenchmarkId::new("blake2b", label), &data, |b, data| {
-            b.iter(|| {
-                let mut hasher = Blake2b512::new();
-                Digest::update(&mut hasher, data);
-                hasher.finalize()
-            })
-        });
+        for &algo in HashAlgorithm::value_variants() {
+            let name = format!("{:?}", algo).to_lowercase();
+            group.bench_with_input(BenchmarkId::new(name, label), &data, |b, data| {
+                b.iter(|| {
+                    let mut hasher = create_hasher(algo);
+                    hasher.update(data);
+                    hasher.finalize()
+                })
+            });
+        }
     }
     group.finish();
 }

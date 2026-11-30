@@ -4,12 +4,13 @@
 use crate::db::{Database, PendingFile};
 use crate::utils::{bytes_value, format_bytes, probe, Logger};
 use anyhow::{anyhow, Result};
-use blake2::{Blake2b512, Digest as Blake2Digest};
+use blake2::Blake2b512;
 use clap::ValueEnum;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use filetime::{set_file_times, FileTime};
 use md5::Md5;
 use sha1::Sha1;
+use sha2::digest::DynDigest;
 use sha2::Sha256;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -53,57 +54,13 @@ pub struct Transfer {
     pub progress_interval: Duration,
 }
 
-trait DynDigest: Send {
-    fn update(&mut self, data: &[u8]);
-    fn finalize_hex(&self) -> String;
-}
-
-struct Md5Wrapper(Md5);
-impl DynDigest for Md5Wrapper {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize_hex(&self) -> String {
-        hex::encode(self.0.clone().finalize())
-    }
-}
-
-struct Sha1Wrapper(Sha1);
-impl DynDigest for Sha1Wrapper {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize_hex(&self) -> String {
-        hex::encode(self.0.clone().finalize())
-    }
-}
-
-struct Sha256Wrapper(Sha256);
-impl DynDigest for Sha256Wrapper {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-    fn finalize_hex(&self) -> String {
-        hex::encode(self.0.clone().finalize())
-    }
-}
-
-struct Blake2bWrapper(Blake2b512);
-impl DynDigest for Blake2bWrapper {
-    fn update(&mut self, data: &[u8]) {
-        Blake2Digest::update(&mut self.0, data);
-    }
-    fn finalize_hex(&self) -> String {
-        hex::encode(self.0.clone().finalize())
-    }
-}
-
-fn create_hasher(algo: HashAlgorithm) -> Box<dyn DynDigest> {
+/// Incremental hasher for the chosen algorithm
+pub fn create_hasher(algo: HashAlgorithm) -> Box<dyn DynDigest + Send> {
     match algo {
-        HashAlgorithm::Md5 => Box::new(Md5Wrapper(Md5::new())),
-        HashAlgorithm::Sha1 => Box::new(Sha1Wrapper(Sha1::new())),
-        HashAlgorithm::Sha256 => Box::new(Sha256Wrapper(Sha256::new())),
-        HashAlgorithm::Blake2b => Box::new(Blake2bWrapper(Blake2b512::new())),
+        HashAlgorithm::Md5 => Box::new(Md5::default()),
+        HashAlgorithm::Sha1 => Box::new(Sha1::default()),
+        HashAlgorithm::Sha256 => Box::new(Sha256::default()),
+        HashAlgorithm::Blake2b => Box::new(Blake2b512::default()),
     }
 }
 
@@ -442,7 +399,7 @@ fn read_file(
     if read != metadata.len() {
         return Err(io::Error::other(format!("size changed during read ({} -> {} bytes)", metadata.len(), read)));
     }
-    Ok(Some(hasher.finalize_hex()))
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 /// A file being written: the open temporary file and where it goes when complete
@@ -703,27 +660,18 @@ mod tests {
 
     #[test]
     fn test_create_hasher() {
-        let mut h = create_hasher(HashAlgorithm::Md5);
-        h.update(b"hello");
-        assert_eq!(h.finalize_hex(), "5d41402abc4b2a76b9719d911017c592");
-
-        let mut h = create_hasher(HashAlgorithm::Sha1);
-        h.update(b"hello");
-        assert_eq!(h.finalize_hex(), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d");
-
-        let mut h = create_hasher(HashAlgorithm::Sha256);
-        h.update(b"hello");
-        assert_eq!(
-            h.finalize_hex(),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-
-        let mut h = create_hasher(HashAlgorithm::Blake2b);
-        h.update(b"hello");
-        assert_eq!(
-            h.finalize_hex(),
-            "e4cfa39a3d37be31c59609e807970799caa68a19bfaa15135f165085e01d41a65ba1e1b146aeb6bd0092b49eac214c103ccfa3a365954bbbe52f74a2b3620c94"
-        );
+        let expected = [
+            (HashAlgorithm::Md5, "5d41402abc4b2a76b9719d911017c592"),
+            (HashAlgorithm::Sha1, "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"),
+            (HashAlgorithm::Sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+            (HashAlgorithm::Blake2b, "e4cfa39a3d37be31c59609e807970799caa68a19bfaa15135f165085e01d41a65ba1e1b146aeb6bd0092b49eac214c103ccfa3a365954bbbe52f74a2b3620c94"),
+        ];
+        for (algo, hash) in expected {
+            let mut h = create_hasher(algo);
+            h.update(b"hel");
+            h.update(b"lo");
+            assert_eq!(hex::encode(h.finalize()), hash, "{:?}", algo);
+        }
     }
 
     #[test]

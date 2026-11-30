@@ -4,38 +4,30 @@ A high-performance application designed to reliably migrate large datasets betwe
 
 ## Features
 
-- **Producer-Consumer Architecture**: Decouples read and write operations for full-duplex throughput.
-- **Resumable**: Uses a local SQLite database to track file state, enabling immediate startup and efficient resumption.
-- **Bandwidth Limiting**: Configurable transfer speed limit.
-- **Integrity**: On-the-fly checksum calculation and metadata synchronization (mtime, atime).
-- **Mirroring**: Optional cleanup of extra files at the destination (with safety checks).
+- **Producer-Consumer Architecture**: A reader and a writer joined by a queue, for full-duplex throughput; `--jobs N` runs N reader-writer pairs in parallel for destinations that are slow per stream.
+- **Resumable**: Uses a local SQLite database (WAL, readable during a run) to track file state, enabling immediate startup and efficient resumption.
+- **Bandwidth Limiting**: Configurable transfer speed limit, shared by all jobs.
+- **Integrity**: On-the-fly checksum calculation and metadata synchronization (mtime, atime). Each file is written to `.hsync-tmp/` in the destination root and renamed into place after `fsync`, so a final name never holds a partial file.
+- **Failures**: An error on one file marks that file `failed` and the run goes on, but only after a probe confirms that the source root lists files and the destination root holds its `.hsync-dest` marker; otherwise the run waits for the roots to return. An unmounted share looks like an empty directory, so the probe, the marker, and a guard that refuses a scan finding fewer than half the files the database knows (override: `--accept-source-shrink`) keep an outage from marking files failed or deleting destination files. No space or quota left on the destination ends the run without a probe.
+- **Mirroring**: Optional cleanup of extra files at the destination (`--delete-extras`), refused above `--max-delete` files (default 1000); `--dry-run` scans and reports what it would transfer and, with `--delete-extras`, delete (`WOULD_DELETE` lines in the log), changing nothing.
 
 ## Usage
 
 ```bash
-cargo run --release -- \
-  --source /path/to/source \
-  --dest /path/to/destination \
-  --bwlimit 20M
+hsync --source /mnt/source --dest /mnt/dest --db sync.db --log sync.log --jobs 3
+hsync --status --db sync.db --failed
 ```
 
-### Arguments
+All options are in `hsync --help`. Every run that takes the lock writes a `START` and a `SUMMARY` line to the log; `PROGRESS` and `SUMMARY` lines also go to standard output.
 
-- `--source`: Path to source directory.
-- `--dest`: Path to destination directory.
-- `--db`: Local database file path (default: `hsync.db`).
-- `--log`: Audit log file path (default: `hsync.log`).
-- `--bwlimit`: Maximum transfer speed. Supports human-readable suffixes:
-  - `K` or `k`: Kibibytes (×1024)
-  - `M` or `m`: Mebibytes (×1024²)
-  - `G` or `g`: Gibibytes (×1024³)
-  - No suffix: raw bytes per second
-  - Examples: `20M`, `512K`, `1.5G`, `20000000`
-- `--checksum`: Checksum algorithm to use (default: `sha256`). Supported values: `md5`, `sha1`, `sha256`, `blake2b`.
-- `--delete-extras`: Enable deletion of extra files in destination.
-- `--rescan`: Force a full rescan, ignoring any existing backlog.
-- `--block-size`: Block size for file transfer (e.g., `1M`, `512K`). Default: `5MiB`.
-- `--queue-capacity`: Size of the block queue. Default: `20`.
+| Exit code | Meaning |
+|---|---|
+| 0 | Complete: nothing pending or failed, no scan errors, cleanup (if requested) not refused. A resumed run does not scan, so it skips cleanup (`cleanup=skipped_no_scan`) |
+| 1 | Aborted: invalid arguments, roots unavailable after the retries, no space, database error, or a refusal (source shrank, destination marker missing, database of another sync) |
+| 2 | Finished but incomplete: the `SUMMARY` line says why; `--status --failed` lists failed files |
+| 3 | Another run holds the database's lock; try later |
+
+A database written by an earlier version is migrated on its first run, keeping its hashes; its first scan also removes records of files no longer in the source. Earlier versions take no lock, so do not run this version on a database an earlier version is using.
 
 ## Build
 
@@ -51,7 +43,7 @@ Run hash algorithm throughput benchmarks with:
 cargo bench
 ```
 
-This benchmarks MD5, SHA1, SHA256, and BLAKE2b at various block sizes (1KiB, 64KiB, 1MiB, 5MiB). Results are saved to `target/criterion/`.
+This benchmarks MD5, SHA1, SHA256, and BLAKE2b, through the hasher the transfer uses, at block sizes from 1 KiB to 5 MiB. Results are saved to `target/criterion/`.
 
 ## Specification
 

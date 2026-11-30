@@ -1,17 +1,26 @@
 //! Scan: both trees are walked in parallel into temporary tables, and SQL updates the backlog
 //! in one transaction, so that an interrupted scan leaves the previous state intact.
 use crate::db::Database;
-use crate::utils::{is_reserved, Logger};
+use crate::utils::{is_reserved, probe_dest, probe_source, Logger};
 use anyhow::{bail, Result};
 use filetime::FileTime;
 use rusqlite::params;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
-/// One file found by a walk: side (true = source), relative path, mtime, atime, size, mode
-type Entry = (bool, String, i64, i64, u64, u32);
+/// One file found by a walk: side (true = source), relative path, its folded form, mtime,
+/// atime, size, mode
+type Entry = (bool, String, String, i64, i64, u64, u32);
+
+/// A path as a case-insensitive share compares it: Unicode lowercase, NFC. SQLite's NOCASE
+/// folds only ASCII, so `ação.txt` and `AÇÃO.TXT` would differ there.
+pub fn fold(rel: &str) -> String {
+    rel.to_lowercase().nfc().collect()
+}
 
 pub struct ScanOutcome {
     pub source_files: u64,
@@ -21,35 +30,24 @@ pub struct ScanOutcome {
     pub errors: u64,
 }
 
-/// Runs the scan inside a transaction it opens and leaves open: the caller commits it, or rolls
-/// it back for a dry run. On error the transaction is rolled back here. The temporary tables
-/// `src` and `dst` (relative path, mtime, size) stay available for cleanup.
+/// Runs the scan. It must run inside a transaction of the caller, who commits it, or rolls it
+/// back for a dry run or on error. The temporary tables `src` and `dst` (relative path, mtime,
+/// size) stay available for cleanup. `marker_expected` is false only in a dry run of a new
+/// database, which does not create the destination marker.
 pub fn run_scan(
     source_dir: &Path,
     dest_dir: &Path,
     db: &Database,
     logger: &Logger,
     accept_source_shrink: bool,
-) -> Result<ScanOutcome> {
-    db.conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = scan_in_transaction(source_dir, dest_dir, db, logger, accept_source_shrink);
-    if result.is_err() {
-        let _ = db.conn.execute_batch("ROLLBACK");
-    }
-    result
-}
-
-fn scan_in_transaction(
-    source_dir: &Path,
-    dest_dir: &Path,
-    db: &Database,
-    logger: &Logger,
-    accept_source_shrink: bool,
+    progress_interval: Duration,
+    marker_expected: bool,
 ) -> Result<ScanOutcome> {
     db.conn.execute_batch(
         "DROP TABLE IF EXISTS temp.src; DROP TABLE IF EXISTS temp.dst;
-         CREATE TEMP TABLE src (rel TEXT PRIMARY KEY, mtime INTEGER, atime INTEGER, size INTEGER, mode INTEGER);
-         CREATE TEMP TABLE dst (rel TEXT PRIMARY KEY, mtime INTEGER, size INTEGER);",
+         CREATE TEMP TABLE src (rel TEXT PRIMARY KEY, fold TEXT, mtime INTEGER, atime INTEGER, size INTEGER, mode INTEGER);
+         CREATE TEMP TABLE dst (rel TEXT PRIMARY KEY, fold TEXT, mtime INTEGER, size INTEGER);
+         CREATE INDEX temp.src_fold ON src (fold);",
     )?;
 
     let (tx, rx) = mpsc::sync_channel::<Entry>(10_000);
@@ -59,23 +57,29 @@ fn scan_in_transaction(
     let source_walk = thread::spawn(move || walk(&s, true, src_tx, &log_s));
     let dest_walk = thread::spawn(move || walk(&d, false, dst_tx, &log_d));
 
-    let mut insert_src = db.conn.prepare("INSERT INTO src VALUES (?1, ?2, ?3, ?4, ?5)")?;
-    let mut insert_dst = db.conn.prepare("INSERT INTO dst VALUES (?1, ?2, ?3)")?;
+    let mut insert_src = db.conn.prepare("INSERT INTO src VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+    let mut insert_dst = db.conn.prepare("INSERT INTO dst VALUES (?1, ?2, ?3, ?4)")?;
     let (mut source_files, mut dest_files) = (0u64, 0u64);
-    for (is_source, rel, mtime, atime, size, mode) in rx {
+    let mut last_progress = Instant::now();
+    for (is_source, rel, folded, mtime, atime, size, mode) in rx {
         if is_source {
-            insert_src.execute(params![rel, mtime, atime, size, mode])?;
+            insert_src.execute(params![rel, folded, mtime, atime, size, mode])?;
             source_files += 1;
         } else {
-            insert_dst.execute(params![rel, mtime, size])?;
+            insert_dst.execute(params![rel, folded, mtime, size])?;
             dest_files += 1;
         }
-        if (source_files + dest_files) % 100_000 == 0 {
-            println!("Scanning: {} source files, {} destination files", source_files, dest_files);
+        if last_progress.elapsed() >= progress_interval {
+            last_progress = Instant::now();
+            logger.emit(&format!("PROGRESS phase=scan source_files={} dest_files={}", source_files, dest_files));
         }
     }
     let errors = source_walk.join().unwrap() + dest_walk.join().unwrap();
 
+    // A root that went during the walk read as empty or partial: the scan is not trusted
+    if let Err(e) = probe_source(source_dir).and_then(|()| probe_dest(dest_dir, marker_expected)) {
+        bail!("Scan abandoned, a root became unavailable during it: {}", e);
+    }
     // Source guard: an unmounted share is an empty, readable directory
     let known: u64 = db.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?;
     if source_files * 2 < known && !accept_source_shrink {
@@ -108,14 +112,12 @@ fn scan_in_transaction(
         params![src_root, dst_root],
     )?;
     // Records of files no longer in the source, unless their absence may be a read error
+    let mut removed = 0;
     if errors == 0 {
-        let removed = db.conn.execute(
+        removed = db.conn.execute(
             "DELETE FROM files WHERE substr(source_path, length(?1) + 2) NOT IN (SELECT rel FROM src)",
             [src_root],
         )?;
-        if removed > 0 {
-            logger.log(&format!("Removed {} records of files no longer in the source", removed))?;
-        }
     }
     db.conn.execute(
         "UPDATE sync SET scan_completed_at = unixepoch(), scan_errors = ?1",
@@ -125,10 +127,10 @@ fn scan_in_transaction(
         .conn
         .query_row("SELECT COUNT(*) FROM files WHERE status = 'pending'", [], |r| r.get(0))?;
 
-    println!(
-        "Scan complete: {} source files, {} destination files, {} to transfer, {} scan errors",
-        source_files, dest_files, pending, errors
-    );
+    logger.emit(&format!(
+        "PROGRESS phase=scan done=1 source_files={} dest_files={} pending={} scan_errors={} removed_records={}",
+        source_files, dest_files, pending, errors, removed
+    ));
     Ok(ScanOutcome { source_files, dest_files, pending: pending as u64, errors })
 }
 
@@ -180,6 +182,7 @@ fn walk(root: &PathBuf, is_source: bool, tx: mpsc::SyncSender<Entry>, logger: &L
         let entry = (
             is_source,
             rel.to_string(),
+            fold(rel),
             FileTime::from_last_modification_time(&metadata).unix_seconds(),
             FileTime::from_last_access_time(&metadata).unix_seconds(),
             metadata.len(),

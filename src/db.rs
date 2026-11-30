@@ -26,9 +26,27 @@ impl Database {
     /// Opens (creating if needed) and migrates the database. WAL lets other processes read it
     /// while a run writes; the busy timeout covers their short read locks.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let db = Self::connect(path)?;
+        db.use_wal()?;
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn use_wal(&self) -> Result<()> {
+        Ok(self.conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?)
+    }
+
+    /// Opens without migrating or changing the journal mode: `check_roots` migrates once the
+    /// database is known to belong to the given roots
+    pub fn connect<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(60))?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        Ok(Self { conn })
+    }
+
+    /// Creates the tables, or adds what a database of an earlier version lacks
+    pub fn migrate(&self) -> Result<()> {
+        let conn = &self.conn;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS files (
                 source_path TEXT PRIMARY KEY,
@@ -52,10 +70,10 @@ impl Database {
             );",
         )?;
         // Databases of earlier versions lack this column
-        if !has_last_error(&conn)? {
+        if !has_last_error(conn)? {
             conn.execute_batch("ALTER TABLE files ADD COLUMN last_error TEXT")?;
         }
-        Ok(Self { conn })
+        Ok(())
     }
 
     /// Opens without writing anything, for --status; works on databases of earlier versions.
@@ -66,8 +84,9 @@ impl Database {
     }
 
     /// Binds the database to its roots. A database of an earlier version (no sync row) is
-    /// accepted only if every recorded path lies under the given roots. Returns true when the
-    /// roots were stored now (first run of this database).
+    /// accepted only if every recorded path lies under the given roots; only then is it
+    /// migrated and are the roots stored. Returns true when the roots were stored now (first
+    /// run of this database).
     pub fn check_roots(&self, source_root: &str, dest_root: &str) -> Result<bool> {
         if let Some(info) = self.sync_info()? {
             if info.source_root != source_root || info.dest_root != dest_root {
@@ -81,31 +100,37 @@ impl Database {
             }
             return Ok(false);
         }
-        let outside: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM files
-             WHERE substr(source_path, 1, length(?1) + 1) <> ?1 || '/'
-                OR substr(dest_path, 1, length(?2) + 1) <> ?2 || '/'",
-            params![source_root, dest_root],
-            |r| r.get(0),
-        )?;
-        if outside > 0 {
-            bail!("Database has {} records outside {} -> {}", outside, source_root, dest_root);
+        if table_exists(&self.conn, "files")? {
+            let outside: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM files
+                 WHERE substr(source_path, 1, length(?1) + 1) <> ?1 || '/'
+                    OR substr(dest_path, 1, length(?2) + 1) <> ?2 || '/'",
+                params![source_root, dest_root],
+                |r| r.get(0),
+            )?;
+            if outside > 0 {
+                bail!("Database has {} records outside {} -> {}", outside, source_root, dest_root);
+            }
         }
-        self.conn.execute(
-            "INSERT INTO sync (id, source_root, dest_root, created_at) VALUES (1, ?1, ?2, unixepoch())",
-            params![source_root, dest_root],
-        )?;
-        Ok(true)
+        // Migration and roots together, or neither
+        self.conn.execute_batch("SAVEPOINT bind")?;
+        let result = self.migrate().and_then(|()| {
+            self.conn.execute(
+                "INSERT INTO sync (id, source_root, dest_root, created_at) VALUES (1, ?1, ?2, unixepoch())",
+                params![source_root, dest_root],
+            )?;
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK TO bind");
+        }
+        self.conn.execute_batch("RELEASE bind")?;
+        result.map(|()| true)
     }
 
     /// The sync row, if any (None also for a read-only database of an earlier version)
     pub fn sync_info(&self) -> Result<Option<SyncInfo>> {
-        let has_table: bool = self.conn.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'sync'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_table {
+        if !table_exists(&self.conn, "sync")? {
             return Ok(None);
         }
         Ok(self
@@ -194,6 +219,10 @@ impl Database {
     }
 }
 
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [name], |r| r.get(0))?)
+}
+
 fn has_last_error(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'last_error'",
@@ -221,11 +250,12 @@ mod tests {
         )?;
         drop(old);
 
-        let db = Database::open(&path)?;
-        // Roots that do not contain the records are refused, at a path-component boundary
+        let db = Database::connect(&path)?;
+        // Roots that do not contain the records are refused, at a path-component boundary,
+        // and the database is left as the earlier version wrote it
         assert!(db.check_roots("/sr", "/dst").is_err());
         assert!(db.check_roots("/src", "/ds").is_err());
-        assert!(db.sync_info()?.is_none());
+        assert!(!table_exists(&db.conn, "sync")? && !has_last_error(&db.conn)?);
         db.check_roots("/src", "/dst")?;
         assert_eq!(db.get_file_hash("/src/a.bin")?.as_deref(), Some("cafe"));
         assert_eq!(db.pending()?, (1, 7));

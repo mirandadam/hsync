@@ -2,7 +2,7 @@
 //! from a shared feed. A per-file error is checked with the probe: if both roots are fine the
 //! file is marked failed and the job moves on; if not, the job waits for the roots to return.
 use crate::db::{Database, PendingFile};
-use crate::utils::{format_bytes, probe, Logger};
+use crate::utils::{bytes_value, format_bytes, probe, Logger};
 use anyhow::{anyhow, Result};
 use blake2::{Blake2b512, Digest as Blake2Digest};
 use clap::ValueEnum;
@@ -194,6 +194,8 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// Ok(true): the roots are fine now. Ok(false): they failed and came back. Err: they did not
+    /// come back after the configured attempts.
     fn probe_or_wait(&self) -> Result<bool> {
         probe_or_wait(&self.t.source_dir, &self.t.dest_dir, &self.t.retry, self.logger, &self.stop)
     }
@@ -288,21 +290,25 @@ impl Progress {
             files,
             self.files_total,
             self.failed.load(Ordering::Relaxed),
-            format_bytes(bytes),
-            format_bytes(self.bytes_total),
-            format_bytes(rate as u64),
+            bytes_value(bytes),
+            bytes_value(self.bytes_total),
+            bytes_value(rate as u64),
             eta,
             self.current.lock().unwrap().join(" | ")
         )
     }
 }
 
-/// Transfers the pending backlog. Returns an error only when the run must stop (roots gone
-/// after all attempts, no space, database error); files that fail on their own are marked failed.
-pub fn run_transfer(t: &Transfer, db: &Mutex<Database>, logger: &Logger) -> Result<()> {
-    let (files_total, bytes_total) = db.lock().unwrap().pending()?;
+/// Transfers the pending backlog; returns the files and bytes transferred, and an error only
+/// when the run had to stop (roots gone after all attempts, no space, database error). Files
+/// that fail on their own are marked failed.
+pub fn run_transfer(t: &Transfer, db: &Mutex<Database>, logger: &Logger) -> (u64, u64, Result<()>) {
+    let (files_total, bytes_total) = match db.lock().unwrap().pending() {
+        Ok(pending) => pending,
+        Err(e) => return (0, 0, Err(e)),
+    };
     if files_total == 0 {
-        return Ok(());
+        return (0, 0, Ok(()));
     }
     println!("Transferring {} files ({}) with {} job(s)...", files_total, format_bytes(bytes_total), t.jobs);
     let shared = Shared::new(t, db, logger, files_total, bytes_total);
@@ -338,12 +344,11 @@ pub fn run_transfer(t: &Transfer, db: &Mutex<Database>, logger: &Logger) -> Resu
             }
         }
     });
-    let line = shared.progress.line();
-    println!("{}", line);
-    logger.log(&line)?;
+    logger.emit(&shared.progress.line());
+    let (files, bytes) = (shared.progress.files.load(Ordering::Relaxed), shared.progress.bytes.load(Ordering::Relaxed));
     match shared.error.into_inner().unwrap() {
-        Some(e) => Err(e),
-        None => Ok(()),
+        Some(e) => (files, bytes, Err(e)),
+        None => (files, bytes, Ok(())),
     }
 }
 
@@ -353,9 +358,7 @@ fn report_progress(shared: &Shared, done: &AtomicBool) {
         thread::sleep(Duration::from_millis(200));
         if last.elapsed() >= shared.t.progress_interval {
             last = Instant::now();
-            let line = shared.progress.line();
-            println!("{}", line);
-            let _ = shared.logger.log(&line);
+            shared.logger.emit(&shared.progress.line());
         }
     }
 }
@@ -522,7 +525,7 @@ fn write_files(shared: &Shared, job: usize, msg_rx: Receiver<Msg>) {
                 }
                 let _ = shared
                     .logger
-                    .log(&format!("Transferred: {:?} -> {:?} (Hash: {})", source, dest, hash));
+                    .log(&format!("TRANSFERRED source={:?} dest={:?} hash={}", source, dest, hash));
                 shared.progress.files.fetch_add(1, Ordering::Relaxed);
             }
             Msg::Abort => {
@@ -677,7 +680,7 @@ mod tests {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let result = run_transfer(&f.t, &f.db, &f.logger);
+            let (_, _, result) = run_transfer(&f.t, &f.db, &f.logger);
             let failed = f.db.lock().unwrap().failed_files().unwrap().len();
             tx.send((result.map_err(|e| e.to_string()), failed)).unwrap();
         });

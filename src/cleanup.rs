@@ -1,121 +1,90 @@
-use crate::utils::{is_reserved, Logger};
-use anyhow::{bail, Result};
+//! Cleanup (--delete-extras): deletes destination files with no source file, as found by the
+//! scan of this run, after checking each one again.
+use crate::db::Database;
+use crate::pipeline::{probe_or_wait, Retry};
+use crate::utils::{format_bytes, Logger};
+use anyhow::{anyhow, Result};
+use filetime::FileTime;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use walkdir::WalkDir;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
-/// Deletes destination files whose source is confirmed absent. Refuses to run (error, nothing
-/// deleted) unless this run's scan read the whole source and the source root lists files: an
-/// unmounted share is an empty, readable directory, and every file would look extra.
-pub fn run_cleanup(source_dir: &Path, dest_dir: &Path, logger: &Logger, scan_errors: Option<u64>) -> Result<()> {
-    match scan_errors {
-        None => bail!("Cleanup refused: no scan ran in this run (resumed from backlog)"),
-        Some(n) if n > 0 => bail!("Cleanup refused: {} source entries could not be read", n),
-        _ => {}
-    }
-    if fs::read_dir(&source_dir)?.next().is_none() {
-        bail!("Cleanup refused: source root {:?} is empty", source_dir);
-    }
-    println!("Starting cleanup phase...");
-    let mut deleted_count = 0;
+/// A destination file with no source file: relative path, size and mtime seen by the scan
+pub struct Candidate {
+    pub rel: String,
+    pub size: u64,
+    pub mtime: i64,
+}
 
-    let walk = WalkDir::new(dest_dir).into_iter().filter_entry(|e| {
-        !is_reserved(e.path().strip_prefix(dest_dir).unwrap_or(e.path()))
-    });
-    for entry in walk {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            continue;
+/// Destination files of the last scan (temporary tables) with no source file at the same
+/// relative path, compared ignoring case (see `scan::fold`), because on SMB a destination
+/// `a.txt` is the same file as a source `A.txt`
+pub fn candidates(db: &Database) -> Result<Vec<Candidate>> {
+    let mut stmt = db.conn.prepare(
+        "SELECT rel, size, mtime FROM dst d
+         WHERE NOT EXISTS (SELECT 1 FROM src s WHERE s.fold = d.fold)
+         ORDER BY rel",
+    )?;
+    let rows = stmt.query_map([], |r| Ok(Candidate { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The reason cleanup must be refused, if any: more candidates than --max-delete
+pub fn refusal(candidates: &[Candidate], max_delete: u64) -> Option<String> {
+    let bytes: u64 = candidates.iter().map(|c| c.size).sum();
+    (candidates.len() as u64 > max_delete).then(|| {
+        format!(
+            "{} files ({}) to delete exceed --max-delete {}",
+            candidates.len(),
+            format_bytes(bytes),
+            max_delete
+        )
+    })
+}
+
+/// Deletes the candidates; returns how many were deleted. Each deletion is preceded by the probe
+/// (waiting for the roots as the transfer does; cleanup stops with an error if they do not
+/// return), a source check where only "not found" confirms absence, and a check that the
+/// destination file still has the size and mtime of the scan.
+pub fn delete(
+    source: &Path,
+    dest: &Path,
+    candidates: &[Candidate],
+    logger: &Logger,
+    retry: &Retry,
+    progress_interval: Duration,
+) -> Result<u64> {
+    let mut deleted = 0;
+    let mut last_progress = Instant::now();
+    for (i, c) in candidates.iter().enumerate() {
+        if last_progress.elapsed() >= progress_interval {
+            last_progress = Instant::now();
+            logger.emit(&format!("PROGRESS phase=cleanup checked={}/{} deleted={}", i, candidates.len(), deleted));
         }
-
-        let dest_path = entry.path();
-        let relative_path = dest_path.strip_prefix(dest_dir)?;
-        let source_path = source_dir.join(relative_path);
-
-        // Live check: only "not found" confirms absence; any other error keeps the file
-        match fs::symlink_metadata(&source_path) {
+        probe_or_wait(source, dest, retry, logger, &AtomicBool::new(false))
+            .map_err(|e| anyhow!("Cleanup stopped: {}", e))?;
+        match fs::symlink_metadata(source.join(&c.rel)) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Ok(_) => continue,
+            Ok(_) => continue, // appeared in the source since the scan
             Err(e) => {
-                logger.log(&format!("Kept extra (source check failed): {:?} ({})", dest_path, e))?;
+                logger.log(&format!("KEPT path={:?} error={:?}", c.rel, e.to_string()))?;
                 continue;
             }
         }
-        if let Err(e) = fs::remove_file(dest_path) {
-            eprintln!("Failed to delete extra file {:?}: {}", dest_path, e);
-            logger.log(&format!("Failed to delete extra: {:?} ({})", dest_path, e))?;
-        } else {
-            println!("Deleted extra file: {:?}", relative_path);
-            logger.log(&format!("Deleted extra: {:?}", dest_path))?;
-            deleted_count += 1;
+        let path = dest.join(&c.rel);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.len() == c.size && FileTime::from_last_modification_time(&m).unix_seconds() == c.mtime => {}
+            _ => continue, // changed or gone since the scan
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                logger.log(&format!("DELETED path={:?} size={}", path, c.size))?;
+                deleted += 1;
+            }
+            Err(e) => logger.log(&format!("KEPT path={:?} error={:?}", path, e.to_string()))?,
         }
     }
-
-    println!("Cleanup completed. Deleted {} files.", deleted_count);
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs::File;
-    use std::path::PathBuf;
-
-    #[test]
-    fn test_cleanup() -> Result<()> {
-        let source_dir = PathBuf::from("test_cleanup_source");
-        let dest_dir = PathBuf::from("test_cleanup_dest");
-        let log_path = "test_cleanup.log";
-
-        let _ = fs::remove_dir_all(&source_dir);
-        let _ = fs::remove_dir_all(&dest_dir);
-        let _ = fs::remove_file(log_path);
-
-        fs::create_dir_all(&source_dir)?;
-        fs::create_dir_all(&dest_dir)?;
-
-        // Create file in source
-        File::create(source_dir.join("keep.txt"))?;
-        // Create same file in dest
-        File::create(dest_dir.join("keep.txt"))?;
-        // Create extra file in dest
-        File::create(dest_dir.join("extra.txt"))?;
-        let logger = Logger::new(log_path);
-
-        run_cleanup(&source_dir, &dest_dir, &logger, Some(0))?;
-
-        assert!(dest_dir.join("keep.txt").exists());
-        assert!(!dest_dir.join("extra.txt").exists());
-
-        // Cleanup
-        fs::remove_dir_all(source_dir)?;
-        fs::remove_dir_all(dest_dir)?;
-        fs::remove_file(log_path)?;
-        let _ = fs::remove_file("test_cleanup.db");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_cleanup_refusals_delete_nothing() -> Result<()> {
-        let source = tempfile::tempdir()?;
-        let dest = tempfile::tempdir()?;
-        let only_in_dest = dest.path().join("only_in_dest.txt");
-        File::create(&only_in_dest)?;
-        let logger = Logger::new(dest.path().join("log").to_str().unwrap());
-
-        // Empty source root (what an unmounted share looks like), scan errors, no scan in this run
-        for (errors, reason) in [(Some(0), "is empty"), (Some(3), "could not be read"), (None, "no scan")] {
-            let err = run_cleanup(source.path(), dest.path(), &logger, errors).unwrap_err().to_string();
-            assert!(err.contains(reason), "{:?}: {}", errors, err);
-            assert!(only_in_dest.exists(), "{:?} deleted a file", errors);
-        }
-
-        // A source file makes the root non-empty: the extra file is now deleted
-        File::create(source.path().join("other.txt"))?;
-        run_cleanup(source.path(), dest.path(), &logger, Some(0))?;
-        assert!(!only_in_dest.exists());
-        Ok(())
-    }
+    Ok(deleted)
 }

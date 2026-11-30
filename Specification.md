@@ -94,7 +94,7 @@ When the probe fails, the job that ran it waits `--retry-interval-seconds` and p
 
 ### 2.6. The Writer (Consumer)
 
-- **Operation:** Writes each file into a temporary file in `.hsync-tmp/`, kept open from first to last block (not reopened per block). Temporary names do not depend on the length of the destination name.
+- **Operation:** Writes each file into a temporary file in `.hsync-tmp/`, kept open from first to last block (not reopened per block). Temporary names do not depend on the length of the destination name. Every 64 MiB written, the writer starts sending that chunk to the server and waits for the chunk before it (`sync_file_range`), so a file's unsent data stays about two chunks instead of piling up in the page cache and stalling the final `fsync`. On systems without `sync_file_range`, only the final `fsync` flushes.
 - **Completion:** The data is flushed to the server (`fsync`) and the file closed, both checked for errors; the source `mtime` and `atime` are set on it (not permissions; `ctime` cannot be set); then it is renamed to its destination path, creating parent directories and replacing any existing file. Only then is the record marked `synced` with its hash, and a `TRANSFERRED` line logged.
 - **Abort and errors:** On an abort or any error, the temporary file is removed.
 - **Notes:** On SMB, replacing a file by rename may not be atomic: if the rename fails, the destination may lack the file until it is transferred again. While a file is replaced, the destination holds both the old file and the temporary copy.

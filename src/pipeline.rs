@@ -410,9 +410,51 @@ struct OpenFile {
     dest: PathBuf,
     atime: i64,
     mtime: i64,
+    /// Bytes written, the end of the last chunk sent to the server, and the end of the one before
+    written: u64,
+    sent: u64,
+    confirmed: u64,
 }
 
+/// Size of the chunks a writer sends to the server while it writes
+const FLUSH_CHUNK: u64 = 64 * 1024 * 1024;
+
 impl OpenFile {
+    /// Writes a block. Each full chunk is sent to the server as soon as it is written, and the
+    /// writer waits for the chunk before it: the data not yet on the server stays about two
+    /// chunks, instead of the whole file piling up in the page cache and stalling the final
+    /// fsync (and the other jobs' files behind it).
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.file.write_all(data)?;
+        self.written += data.len() as u64;
+        if self.written - self.sent >= FLUSH_CHUNK {
+            self.sync_range(self.sent, self.written, false)?;
+            self.sync_range(self.confirmed, self.sent, true)?;
+            (self.confirmed, self.sent) = (self.sent, self.written);
+        }
+        Ok(())
+    }
+
+    /// Starts writeback of a range, and with `wait` waits until it is on the server
+    #[cfg(target_os = "linux")]
+    fn sync_range(&self, from: u64, to: u64, wait: bool) -> io::Result<()> {
+        use libc::{SYNC_FILE_RANGE_WAIT_AFTER as AFTER, SYNC_FILE_RANGE_WAIT_BEFORE as BEFORE, SYNC_FILE_RANGE_WRITE as WRITE};
+        use std::os::fd::AsRawFd;
+        if to == from {
+            return Ok(());
+        }
+        let flags = if wait { BEFORE | WRITE | AFTER } else { WRITE };
+        // SAFETY: plain syscall on a file descriptor owned by `self.file`
+        let r = unsafe { libc::sync_file_range(self.file.as_raw_fd(), from as i64, (to - from) as i64, flags) };
+        if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Elsewhere there is no sync_file_range; the final fsync flushes the whole file
+    #[cfg(not(target_os = "linux"))]
+    fn sync_range(&self, _from: u64, _to: u64, _wait: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     fn discard(self) {
         drop(self.file);
         let _ = fs::remove_file(&self.tmp);
@@ -438,7 +480,7 @@ fn write_files(shared: &Shared, job: usize, msg_rx: Receiver<Msg>) {
                 let tmp = tmp_dir.join(format!("{}-{}.tmp", job, counter));
                 match File::create(&tmp) {
                     Ok(file) => {
-                        current = Some(OpenFile { file, tmp, source, dest, atime, mtime });
+                        current = Some(OpenFile { file, tmp, source, dest, atime, mtime, written: 0, sent: 0, confirmed: 0 });
                         discarding = false;
                     }
                     Err(e) => {
@@ -455,7 +497,7 @@ fn write_files(shared: &Shared, job: usize, msg_rx: Receiver<Msg>) {
                 if let Some(limiter) = &shared.limiter {
                     limiter.take(data.len());
                 }
-                if let Err(e) = open.file.write_all(&data) {
+                if let Err(e) = open.write(&data) {
                     let open = current.take().unwrap();
                     let source = open.source.clone();
                     open.discard();
@@ -644,6 +686,30 @@ mod tests {
         let (result, failed) = rx.recv_timeout(Duration::from_secs(30)).expect("the transfer hung");
         assert!(result.unwrap_err().contains("unavailable"));
         assert_eq!(failed, 0, "an outage must not mark files failed");
+    }
+
+    #[test]
+    fn test_writer_sends_each_chunk_and_waits_for_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("t");
+        let mut open = OpenFile {
+            file: File::create(&tmp).unwrap(),
+            tmp: tmp.clone(),
+            source: PathBuf::new(),
+            dest: PathBuf::new(),
+            atime: 0,
+            mtime: 0,
+            written: 0,
+            sent: 0,
+            confirmed: 0,
+        };
+        let block = vec![7u8; 4 * 1024 * 1024];
+        for _ in 0..33 {
+            open.write(&block).unwrap();
+        }
+        let mib = 1024 * 1024;
+        assert_eq!((open.written, open.sent, open.confirmed), (132 * mib, 128 * mib, 64 * mib));
+        assert_eq!(fs::metadata(&tmp).unwrap().len(), 132 * mib);
     }
 
     #[test]

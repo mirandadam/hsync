@@ -66,8 +66,9 @@ impl Database {
     }
 
     /// Binds the database to its roots. A database of an earlier version (no sync row) is
-    /// accepted only if every recorded path lies under the given roots.
-    pub fn check_roots(&self, source_root: &str, dest_root: &str) -> Result<()> {
+    /// accepted only if every recorded path lies under the given roots. Returns true when the
+    /// roots were stored now (first run of this database).
+    pub fn check_roots(&self, source_root: &str, dest_root: &str) -> Result<bool> {
         if let Some(info) = self.sync_info()? {
             if info.source_root != source_root || info.dest_root != dest_root {
                 bail!(
@@ -78,7 +79,7 @@ impl Database {
                     dest_root
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
         let outside: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM files
@@ -94,7 +95,7 @@ impl Database {
             "INSERT INTO sync (id, source_root, dest_root, created_at) VALUES (1, ?1, ?2, unixepoch())",
             params![source_root, dest_root],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// The sync row, if any (None also for a read-only database of an earlier version)
@@ -144,12 +145,14 @@ impl Database {
         )?)
     }
 
-    pub fn pending_files(&self) -> Result<Vec<PendingFile>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT source_path, dest_path FROM files WHERE status = 'pending'")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(PendingFile { source_path: r.get(0)?, dest_path: r.get(1)? })
+    /// Up to `limit` pending files with rowid greater than `after`, in rowid order
+    pub fn pending_page(&self, after: i64, limit: i64) -> Result<Vec<(i64, PendingFile)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT rowid, source_path, dest_path FROM files
+             WHERE status = 'pending' AND rowid > ?1 ORDER BY rowid LIMIT ?2",
+        )?;
+        let rows = stmt.query_map([after, limit], |r| {
+            Ok((r.get(0)?, PendingFile { source_path: r.get(1)?, dest_path: r.get(2)? }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

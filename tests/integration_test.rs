@@ -157,7 +157,51 @@ fn test_resume_from_old_database_with_vanished_file() -> Result<()> {
     e.run(&[])?;
     assert_eq!(fs::read_to_string(e.dst.join("real.txt"))?, "real");
     assert!(!e.dst.join("ghost.txt").exists());
-    assert!(fs::read_to_string(&e.log)?.contains("source file no longer exists"));
+    // The vanished file is failed instead of staying pending, so later runs scan again
+    let failed = e.db().failed_files()?;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, e.src.join("ghost.txt").to_str().unwrap());
+    assert!(failed[0].1.as_deref().unwrap().contains("No such file"), "{:?}", failed);
+    Ok(())
+}
+
+#[test]
+fn test_parallel_jobs_copy_each_file_once() -> Result<()> {
+    let e = env();
+    for i in 0..40 {
+        put(&e.src.join(format!("d{}/f{}.bin", i % 4, i)), &format!("{}", i).repeat(1000 + i), 1_600_000_000 + i as i64);
+    }
+    e.run(&["--jobs", "3", "--block-size", "1K", "--bwlimit", "50M"])?;
+    for i in 0..40 {
+        let rel = format!("d{}/f{}.bin", i % 4, i);
+        assert_eq!(fs::read(e.dst.join(&rel))?, fs::read(e.src.join(&rel))?, "{}", rel);
+    }
+    let transfers = fs::read_to_string(&e.log)?.matches("Transferred").count();
+    assert_eq!(transfers, 40);
+    Ok(())
+}
+
+#[test]
+fn test_failing_file_does_not_stop_the_others() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    put(&e.src.join("a.txt"), "a", 1_600_000_000);
+    put(&e.src.join("locked.txt"), "secret", 1_600_000_000);
+    put(&e.src.join("z.txt"), "z", 1_600_000_000);
+    fs::set_permissions(e.src.join("locked.txt"), fs::Permissions::from_mode(0o000))?;
+    if fs::File::open(e.src.join("locked.txt")).is_ok() {
+        return Ok(()); // running as root: permissions are not enforced
+    }
+    // A leftover from an interrupted run is removed at startup
+    put(&e.dst.join(".hsync-tmp/leftover.tmp"), "partial", 1_600_000_000);
+    e.run(&[])?;
+    assert_eq!(fs::read_to_string(e.dst.join("a.txt"))?, "a");
+    assert_eq!(fs::read_to_string(e.dst.join("z.txt"))?, "z");
+    assert!(!e.dst.join("locked.txt").exists());
+    let failed = e.db().failed_files()?;
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].1.as_deref().unwrap().contains("Permission denied"), "{:?}", failed);
+    assert_eq!(fs::read_dir(e.dst.join(".hsync-tmp"))?.count(), 0);
     Ok(())
 }
 

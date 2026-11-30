@@ -1,18 +1,22 @@
-use crate::db::Database;
-use crate::utils::{format_bytes, Logger};
-use anyhow::{Context, Result};
+//! Transfer phase: N jobs, each a reader and a writer joined by a queue, take pending files
+//! from a shared feed. A per-file error is checked with the probe: if both roots are fine the
+//! file is marked failed and the job moves on; if not, the job waits for the roots to return.
+use crate::db::{Database, PendingFile};
+use crate::utils::{format_bytes, probe, Logger};
+use anyhow::{anyhow, Result};
 use blake2::{Blake2b512, Digest as Blake2Digest};
 use clap::ValueEnum;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use filetime::{set_file_times, FileTime};
-use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::Sha256;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::IntoRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,28 +28,29 @@ pub enum HashAlgorithm {
     Blake2b,
 }
 
-/// What the reader sends the writer for each file, in order: Start, Data..., then End or Abort.
+/// What a reader sends its writer for each file, in order: Start, Data..., then End; or Abort
+/// after Start, when the reader failed on the file (it has already handled the error).
 #[derive(Debug)]
 pub enum Msg {
     Start { source: PathBuf, dest: PathBuf, atime: i64, mtime: i64 },
     Data(Vec<u8>),
     /// The whole file was read; carries its hash
     End(String),
-    /// The reader failed; the writer discards the file
+    /// The reader failed on this file: discard what was written
     Abort,
 }
 
-#[derive(Clone)]
-pub struct PipelineConfig {
+/// Settings of the transfer phase
+pub struct Transfer {
     pub source_dir: PathBuf,
     pub dest_dir: PathBuf,
-    pub bw_limit: Option<u64>, // bytes per second
-    #[allow(dead_code)]
-    pub db_path: String,
-    #[allow(dead_code)]
-    pub log_path: String,
     pub hash_algo: HashAlgorithm,
     pub block_size: usize,
+    pub queue_capacity: usize,
+    pub jobs: usize,
+    pub bw_limit: Option<u64>,
+    pub retry: Retry,
+    pub progress_interval: Duration,
 }
 
 trait DynDigest: Send {
@@ -123,138 +128,321 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-/// Producer that reads files from the database backlog (pending files).
-pub fn run_producer(
-    config: PipelineConfig,
-    sender: Sender<Msg>,
-    db: std::sync::Arc<std::sync::Mutex<Database>>,
-    logger: std::sync::Arc<Logger>,
-) -> Result<()> {
-    let mut total_bytes_sent = 0u64;
-    let transfer_start = Instant::now();
-
-    let (pending_files, total_pending_bytes) = {
-        let db_guard = db.lock().unwrap();
-        (
-            db_guard.pending_files()?,
-            db_guard.pending()?.1,
-        )
-    };
-
-    let total_files = pending_files.len();
-    if total_files == 0 {
-        println!("No files to transfer.");
-        return Ok(());
-    }
-
-    println!(
-        "Transferring {} files ({})...",
-        total_files,
-        format_bytes(total_pending_bytes)
-    );
-
-    // Per-file progress bar for ETA and bandwidth display
-    let pb = ProgressBar::new(0);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .with_key(
-                "eta_formatted",
-                |state: &ProgressState, w: &mut dyn std::fmt::Write| {
-                    write!(w, "{}", format_duration(state.eta())).unwrap()
-                },
-            )
-            .template("{spinner:.green} {msg}\n[{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA: {eta_formatted})")?
-            .progress_chars("=>-"),
-    );
-    let message = |index: usize, sent: u64, path: &std::path::Path| {
-        let elapsed = transfer_start.elapsed().as_secs_f64();
-        let eta = if sent > 0 && elapsed > 0.0 {
-            let rate = sent as f64 / elapsed;
-            let remaining = total_pending_bytes.saturating_sub(sent);
-            format!(" Backlog ETA: {}", format_duration(Duration::from_secs_f64(remaining as f64 / rate)))
-        } else {
-            String::new()
-        };
-        format!("[{}/{} Total: {}{}] {}", index, total_files, format_bytes(sent), eta, path.display())
-    };
-
-    let mut buffer = vec![0u8; config.block_size];
-    for (index, file_record) in pending_files.into_iter().enumerate() {
-        let source = PathBuf::from(&file_record.source_path);
-        let relative_path = source.strip_prefix(&config.source_dir).unwrap_or(&source).to_path_buf();
-
-        // Open first, then read metadata from the handle: no gap between the check and the open
-        let mut file = match File::open(&source) {
-            Ok(f) => f,
-            Err(e) => {
-                let reason = if e.kind() == std::io::ErrorKind::NotFound {
-                    "source file no longer exists".to_string()
-                } else {
-                    format!("open error - {}", e)
-                };
-                let _ = logger.log(&format!("Skipping ({}): {:?}", reason, source));
-                continue;
-            }
-        };
-        let metadata = file.metadata()?;
-        let size = metadata.len();
-
-        pb.set_length(size);
-        pb.set_position(0);
-        pb.set_message(message(index + 1, total_bytes_sent, &relative_path));
-
-        sender
-            .send(Msg::Start {
-                source: source.clone(),
-                dest: PathBuf::from(&file_record.dest_path),
-                atime: FileTime::from_last_access_time(&metadata).unix_seconds(),
-                mtime: FileTime::from_last_modification_time(&metadata).unix_seconds(),
-            })
-            .context("Failed to send block")?;
-
-        let mut hasher = create_hasher(config.hash_algo);
-        let mut file_bytes_sent = 0u64;
-        loop {
-            let bytes_read = match file.read(&mut buffer) {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = sender.send(Msg::Abort);
-                    return Err(e).with_context(|| format!("Read error: {:?}", source));
-                }
-            };
-            if bytes_read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..bytes_read]);
-            // Send may block on backpressure from the bandwidth-limited writer
-            sender
-                .send(Msg::Data(buffer[..bytes_read].to_vec()))
-                .context("Failed to send block")?;
-            file_bytes_sent += bytes_read as u64;
-            total_bytes_sent += bytes_read as u64;
-            pb.set_position(file_bytes_sent);
-            pb.set_message(message(index + 1, total_bytes_sent, &relative_path));
-        }
-
-        // A file that changed size while being read is not a consistent copy
-        if file_bytes_sent != size {
-            sender.send(Msg::Abort).context("Failed to send block")?;
-            let _ = logger.log(&format!(
-                "Skipping (size changed during read, {} -> {} bytes): {:?}",
-                size, file_bytes_sent, source
-            ));
-            continue;
-        }
-        sender
-            .send(Msg::End(hasher.finalize_hex()))
-            .context("Failed to send block")?;
-    }
-
-    pb.finish_with_message(format!("Finished. {}", format_bytes(total_bytes_sent)));
-    Ok(())
+/// State shared by all jobs of a transfer
+struct Shared<'a> {
+    t: &'a Transfer,
+    db: &'a Mutex<Database>,
+    logger: &'a Logger,
+    limiter: Option<Limiter>,
+    progress: Progress,
+    /// Set by the first error that ends the run; every job stops at its next step
+    error: Mutex<Option<anyhow::Error>>,
+    stop: AtomicBool,
+    /// A file was left pending by an outage that passed: another pass over the backlog is needed
+    requeue: AtomicBool,
 }
 
-/// A file being written: the open temporary file and where it goes when complete.
+impl<'a> Shared<'a> {
+    fn new(t: &'a Transfer, db: &'a Mutex<Database>, logger: &'a Logger, files_total: u64, bytes_total: u64) -> Self {
+        Shared {
+            t,
+            db,
+            logger,
+            limiter: t.bw_limit.map(|rate| Limiter::new(rate, t.block_size * t.jobs)),
+            progress: Progress {
+                files_total,
+                bytes_total,
+                files: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+                failed: AtomicU64::new(0),
+                current: Mutex::new(vec![String::new(); t.jobs]),
+                start: Instant::now(),
+            },
+            error: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            requeue: AtomicBool::new(false),
+        }
+    }
+
+    fn abort(&self, e: anyhow::Error) {
+        self.error.lock().unwrap().get_or_insert(e);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Handles a failed file, in the thread that met the error and before it goes on, so the
+    /// probe sees the roots as they were at the error: no space and database errors end the
+    /// run; otherwise the probe decides between marking the file failed and waiting for the
+    /// roots to return.
+    fn fail(&self, source: &Path, error: &io::Error) {
+        if matches!(error.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) {
+            return self.abort(anyhow!("No space on the destination: {}", error));
+        }
+        match self.probe_or_wait() {
+            Ok(true) => {
+                let text = error.to_string();
+                if let Err(e) = self.db.lock().unwrap().mark_failed(&source.to_string_lossy(), &text) {
+                    return self.abort(e);
+                }
+                let _ = self.logger.log(&format!("FAILED source={:?} error={:?}", source, text));
+                self.progress.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => self.requeue.store(true, Ordering::SeqCst),
+            Err(e) => self.abort(e),
+        }
+    }
+
+    fn probe_or_wait(&self) -> Result<bool> {
+        probe_or_wait(&self.t.source_dir, &self.t.dest_dir, &self.t.retry, self.logger, &self.stop)
+    }
+}
+
+/// How long to wait for the roots after a failed probe
+#[derive(Clone, Copy)]
+pub struct Retry {
+    pub attempts: u32,
+    pub interval: Duration,
+}
+
+/// Runs the probe; if it fails, waits and probes again up to `retry.attempts` times (2.2).
+/// Ok(true): the roots are fine. Ok(false): they failed and came back, or `stop` was set
+/// meanwhile. Err: they did not come back.
+pub fn probe_or_wait(source: &Path, dest: &Path, retry: &Retry, logger: &Logger, stop: &AtomicBool) -> Result<bool> {
+    let Err(mut why) = probe(source, dest) else {
+        return Ok(true);
+    };
+    for attempt in 1..=retry.attempts {
+        let _ = logger.log(&format!(
+            "WAIT attempt={}/{} seconds={} error={:?}",
+            attempt,
+            retry.attempts,
+            retry.interval.as_secs(),
+            why
+        ));
+        let until = Instant::now() + retry.interval;
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(200).min(retry.interval));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        match probe(source, dest) {
+            Ok(()) => return Ok(false),
+            Err(e) => why = e,
+        }
+    }
+    Err(anyhow!("Source or destination unavailable after {} attempts: {}", retry.attempts, why))
+}
+
+/// Bandwidth limit shared by all jobs: a token bucket holding at most `burst` bytes, so a pause
+/// does not produce a burst afterwards.
+struct Limiter {
+    rate: f64,
+    burst: f64,
+    state: Mutex<(f64, Instant)>,
+}
+
+impl Limiter {
+    fn new(rate: u64, burst: usize) -> Self {
+        Self { rate: rate as f64, burst: burst as f64, state: Mutex::new((burst as f64, Instant::now())) }
+    }
+    fn take(&self, bytes: usize) {
+        let wait = {
+            let mut state = self.state.lock().unwrap();
+            let now = Instant::now();
+            let tokens = (state.0 + now.duration_since(state.1).as_secs_f64() * self.rate).min(self.burst);
+            *state = (tokens - bytes as f64, now);
+            if state.0 < 0.0 { -state.0 / self.rate } else { 0.0 }
+        };
+        if wait > 0.0 {
+            thread::sleep(Duration::from_secs_f64(wait));
+        }
+    }
+}
+
+/// Counters for the PROGRESS lines
+struct Progress {
+    files_total: u64,
+    bytes_total: u64,
+    files: AtomicU64,
+    bytes: AtomicU64,
+    failed: AtomicU64,
+    current: Mutex<Vec<String>>,
+    start: Instant,
+}
+
+impl Progress {
+    fn line(&self) -> String {
+        let (files, bytes) = (self.files.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed));
+        let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
+        let rate = bytes as f64 / elapsed;
+        let eta = if rate > 0.0 {
+            format_duration(Duration::from_secs_f64(self.bytes_total.saturating_sub(bytes) as f64 / rate))
+        } else {
+            "?".into()
+        };
+        format!(
+            "PROGRESS phase=transfer files={}/{} failed={} bytes={}/{} rate={}/s eta={} current={:?}",
+            files,
+            self.files_total,
+            self.failed.load(Ordering::Relaxed),
+            format_bytes(bytes),
+            format_bytes(self.bytes_total),
+            format_bytes(rate as u64),
+            eta,
+            self.current.lock().unwrap().join(" | ")
+        )
+    }
+}
+
+/// Transfers the pending backlog. Returns an error only when the run must stop (roots gone
+/// after all attempts, no space, database error); files that fail on their own are marked failed.
+pub fn run_transfer(t: &Transfer, db: &Mutex<Database>, logger: &Logger) -> Result<()> {
+    let (files_total, bytes_total) = db.lock().unwrap().pending()?;
+    if files_total == 0 {
+        return Ok(());
+    }
+    println!("Transferring {} files ({}) with {} job(s)...", files_total, format_bytes(bytes_total), t.jobs);
+    let shared = Shared::new(t, db, logger, files_total, bytes_total);
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| report_progress(&shared, &done));
+        // Ends the progress thread also when a job panics, or the scope would wait for it forever
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _done = Done(&done);
+        // A pass goes once over the pending files; another pass follows only if an outage that
+        // passed left files pending
+        for _ in 0..t.retry.attempts.max(1) {
+            let (file_tx, file_rx) = bounded::<PendingFile>(t.jobs * 2);
+            thread::scope(|pass| {
+                pass.spawn(|| feed(&shared, file_tx));
+                for job in 0..t.jobs {
+                    let (msg_tx, msg_rx) = bounded::<Msg>(t.queue_capacity);
+                    let file_rx = file_rx.clone();
+                    let shared = &shared;
+                    pass.spawn(move || read_files(shared, job, file_rx, msg_tx));
+                    pass.spawn(move || write_files(shared, job, msg_rx));
+                }
+                // Only the readers hold the feed: when they stop, the feeder's send fails
+                drop(file_rx);
+            });
+            if shared.stopped() || !shared.requeue.swap(false, Ordering::SeqCst) {
+                break;
+            }
+        }
+    });
+    let line = shared.progress.line();
+    println!("{}", line);
+    logger.log(&line)?;
+    match shared.error.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn report_progress(shared: &Shared, done: &AtomicBool) {
+    let mut last = Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(200));
+        if last.elapsed() >= shared.t.progress_interval {
+            last = Instant::now();
+            let line = shared.progress.line();
+            println!("{}", line);
+            let _ = shared.logger.log(&line);
+        }
+    }
+}
+
+/// Sends the pending files, read from the database a page at a time
+fn feed(shared: &Shared, file_tx: Sender<PendingFile>) {
+    let mut after = 0i64;
+    while !shared.stopped() {
+        let page = match shared.db.lock().unwrap().pending_page(after, 1000) {
+            Ok(page) => page,
+            Err(e) => return shared.abort(e),
+        };
+        let Some((last, _)) = page.last() else { return };
+        after = *last;
+        for (_, file) in page {
+            if file_tx.send(file).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Reader of one job: reads each file it takes from the feed and sends it to its writer
+fn read_files(shared: &Shared, job: usize, file_rx: Receiver<PendingFile>, msg_tx: Sender<Msg>) {
+    let mut buffer = vec![0u8; shared.t.block_size];
+    for pending in file_rx {
+        if shared.stopped() {
+            break;
+        }
+        let source = PathBuf::from(&pending.source_path);
+        let rel = source.strip_prefix(&shared.t.source_dir).unwrap_or(&source).display().to_string();
+        shared.progress.current.lock().unwrap()[job] = rel;
+        let msg = match read_file(shared, &source, PathBuf::from(&pending.dest_path), &mut buffer, &msg_tx) {
+            Ok(None) => continue,
+            Ok(Some(hash)) => Msg::End(hash),
+            Err(error) => {
+                shared.fail(&source, &error);
+                Msg::Abort
+            }
+        };
+        if msg_tx.send(msg).is_err() {
+            break; // the writer stopped
+        }
+    }
+}
+
+/// Sends Start and the Data blocks of one file; returns its hash, or None if the writer stopped
+fn read_file(
+    shared: &Shared,
+    source: &Path,
+    dest: PathBuf,
+    buffer: &mut [u8],
+    msg_tx: &Sender<Msg>,
+) -> io::Result<Option<String>> {
+    // Open first, then read metadata from the handle: no gap between the check and the open
+    let mut file = File::open(source)?;
+    let metadata = file.metadata()?;
+    let start = Msg::Start {
+        source: source.to_path_buf(),
+        dest,
+        atime: FileTime::from_last_access_time(&metadata).unix_seconds(),
+        mtime: FileTime::from_last_modification_time(&metadata).unix_seconds(),
+    };
+    if msg_tx.send(start).is_err() {
+        return Ok(None);
+    }
+    let mut hasher = create_hasher(shared.t.hash_algo);
+    let mut read = 0u64;
+    loop {
+        let n = file.read(buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        read += n as u64;
+        if msg_tx.send(Msg::Data(buffer[..n].to_vec())).is_err() {
+            return Ok(None);
+        }
+    }
+    // A file that changed size while being read is not a consistent copy
+    if read != metadata.len() {
+        return Err(io::Error::other(format!("size changed during read ({} -> {} bytes)", metadata.len(), read)));
+    }
+    Ok(Some(hasher.finalize_hex()))
+}
+
+/// A file being written: the open temporary file and where it goes when complete
 struct OpenFile {
     file: File,
     tmp: PathBuf,
@@ -264,144 +452,250 @@ struct OpenFile {
     mtime: i64,
 }
 
-/// Writer: each file goes to a temporary file in `tmp_dir`, kept open from first to last block,
-/// and is renamed to its destination only after it is flushed to the server and closed.
-pub fn run_consumer(
-    receiver: Receiver<Msg>,
-    tmp_dir: PathBuf,
-    db: std::sync::Arc<std::sync::Mutex<Database>>,
-    logger: std::sync::Arc<Logger>,
-    bw_limit: Option<u64>,
-) -> Result<()> {
-    let start_time = Instant::now();
-    let mut total_bytes_written = 0u64;
-    let mut current: Option<OpenFile> = None;
-    let mut counter = 0u64;
+impl OpenFile {
+    fn discard(self) {
+        drop(self.file);
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
 
-    let result = (|| -> Result<()> {
-        while let Ok(msg) = receiver.recv() {
-            match msg {
-                Msg::Start { source, dest, atime, mtime } => {
-                    counter += 1;
-                    let tmp = tmp_dir.join(format!("{}.tmp", counter));
-                    let file = File::create(&tmp).with_context(|| format!("Create {:?}", tmp))?;
-                    current = Some(OpenFile { file, tmp, source, dest, atime, mtime });
-                }
-                Msg::Data(data) => {
-                    let open = current.as_mut().context("Data block without a file")?;
-                    open.file.write_all(&data).with_context(|| format!("Write {:?}", open.tmp))?;
-                    // Rate limiting on the write side to enable full-duplex streaming
-                    total_bytes_written += data.len() as u64;
-                    if let Some(limit) = bw_limit {
-                        let expected = Duration::from_secs_f64(total_bytes_written as f64 / limit as f64);
-                        let elapsed = start_time.elapsed();
-                        if expected > elapsed {
-                            thread::sleep(expected - elapsed);
-                        }
+/// Writer of one job: each file goes to a temporary file in the destination's `.hsync-tmp/`,
+/// kept open from first to last block, and is renamed into place only after it is flushed to
+/// the server and closed.
+fn write_files(shared: &Shared, job: usize, msg_rx: Receiver<Msg>) {
+    let tmp_dir = shared.t.dest_dir.join(crate::utils::TMP_DIR);
+    let mut current: Option<OpenFile> = None;
+    // After a writer error, the rest of that file's blocks are dropped until its End
+    let mut discarding = false;
+    let mut counter = 0u64;
+    for msg in msg_rx {
+        if shared.stopped() {
+            break;
+        }
+        match msg {
+            Msg::Start { source, dest, atime, mtime } => {
+                counter += 1;
+                let tmp = tmp_dir.join(format!("{}-{}.tmp", job, counter));
+                match File::create(&tmp) {
+                    Ok(file) => {
+                        current = Some(OpenFile { file, tmp, source, dest, atime, mtime });
+                        discarding = false;
                     }
-                }
-                Msg::End(hash) => {
-                    let open = current.take().context("End without a file")?;
-                    let (tmp, source, dest) = (open.tmp.clone(), open.source.clone(), open.dest.clone());
-                    if let Err(e) = finish_file(open) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e.context(format!("Finishing {:?}", dest)));
-                    }
-                    db.lock().unwrap().mark_synced(source.to_str().unwrap(), &hash)?;
-                    logger.log(&format!("Transferred: {:?} -> {:?} (Hash: {})", source, dest, hash))?;
-                }
-                Msg::Abort => {
-                    if let Some(open) = current.take() {
-                        drop(open.file);
-                        let _ = fs::remove_file(&open.tmp);
+                    Err(e) => {
+                        discarding = true;
+                        shared.fail(&source, &e);
                     }
                 }
             }
+            Msg::Data(data) => {
+                if discarding {
+                    continue;
+                }
+                let Some(open) = current.as_mut() else { continue };
+                if let Some(limiter) = &shared.limiter {
+                    limiter.take(data.len());
+                }
+                if let Err(e) = open.file.write_all(&data) {
+                    let open = current.take().unwrap();
+                    let source = open.source.clone();
+                    open.discard();
+                    discarding = true;
+                    shared.fail(&source, &e);
+                    continue;
+                }
+                shared.progress.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            Msg::End(hash) => {
+                let Some(open) = current.take() else { continue };
+                if discarding {
+                    open.discard();
+                    continue;
+                }
+                let (source, dest, tmp) = (open.source.clone(), open.dest.clone(), open.tmp.clone());
+                if let Err(e) = finish_file(open) {
+                    let _ = fs::remove_file(&tmp);
+                    shared.fail(&source, &e);
+                    continue;
+                }
+                if let Err(e) = shared.db.lock().unwrap().mark_synced(&source.to_string_lossy(), &hash) {
+                    return shared.abort(e);
+                }
+                let _ = shared
+                    .logger
+                    .log(&format!("Transferred: {:?} -> {:?} (Hash: {})", source, dest, hash));
+                shared.progress.files.fetch_add(1, Ordering::Relaxed);
+            }
+            Msg::Abort => {
+                if let Some(open) = current.take() {
+                    open.discard();
+                }
+                discarding = false;
+            }
         }
-        Ok(())
-    })();
-
-    // On error, or if the reader stopped mid-file, the partial temporary file is removed
-    if let Some(open) = current.take() {
-        drop(open.file);
-        let _ = fs::remove_file(&open.tmp);
     }
-    result
+    // Stopped, or the reader ended mid-file: the partial temporary file is removed
+    if let Some(open) = current.take() {
+        open.discard();
+    }
 }
 
-/// Flushes and closes the temporary file (checking both), sets its times, then renames it into place.
-fn finish_file(open: OpenFile) -> Result<()> {
-    open.file.sync_all().context("fsync")?;
+/// Flushes and closes the temporary file (checking both), sets its times, then renames it into place
+fn finish_file(open: OpenFile) -> io::Result<()> {
+    open.file.sync_all()?;
     let fd = open.file.into_raw_fd();
     // SAFETY: fd comes from into_raw_fd and is closed exactly once here
     if unsafe { libc::close(fd) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("close");
+        return Err(io::Error::last_os_error());
     }
-    set_file_times(
-        &open.tmp,
-        FileTime::from_unix_time(open.atime, 0),
-        FileTime::from_unix_time(open.mtime, 0),
-    )
-    .context("set times")?;
+    set_file_times(&open.tmp, FileTime::from_unix_time(open.atime, 0), FileTime::from_unix_time(open.mtime, 0))?;
     if let Some(parent) = open.dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(&open.tmp, &open.dest).context("rename")?;
-    Ok(())
+    fs::rename(&open.tmp, &open.dest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;
-    use std::sync::{Arc, Mutex};
 
-    fn start(dir_hint: &str) -> Msg {
-        Msg::Start { source: PathBuf::from("/src/out.bin"), dest: PathBuf::from(dir_hint), atime: 1_600_000_000, mtime: 1_500_000_000 }
+    /// A source root holding `a.bin` (recorded as pending), a destination root with its marker
+    /// and temporary directory, and an old `a.bin` already in the destination.
+    struct Fixture {
+        dir: tempfile::TempDir,
+        t: Transfer,
+        db: Mutex<Database>,
+        logger: Logger,
     }
 
-    #[test]
-    fn test_writer_never_leaves_partial_file_under_final_name() {
-        for (case, tail) in [("abort", Some(Msg::Abort)), ("reader stopped mid-file", None)] {
-            let dir = tempfile::tempdir().unwrap();
-            let dest = dir.path().join("out.bin");
-            fs::write(&dest, "old").unwrap();
-            let tmp_dir = dir.path().join("tmp");
-            fs::create_dir(&tmp_dir).unwrap();
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir_all(dst.join(crate::utils::TMP_DIR)).unwrap();
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a.bin"), "new content").unwrap();
+        fs::write(dst.join(crate::utils::MARKER), "").unwrap();
+        fs::write(dst.join("a.bin"), "old").unwrap();
+        let db = Database::open(":memory:").unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO files (source_path, dest_path, size, status) VALUES (?1, ?2, 11, 'pending')",
+                [src.join("a.bin").to_str().unwrap(), dst.join("a.bin").to_str().unwrap()],
+            )
+            .unwrap();
+        let t = Transfer {
+            source_dir: src,
+            dest_dir: dst,
+            hash_algo: HashAlgorithm::Sha256,
+            block_size: 4,
+            queue_capacity: 4,
+            jobs: 1,
+            bw_limit: None,
+            retry: Retry { attempts: 1, interval: Duration::ZERO },
+            progress_interval: Duration::from_secs(3600),
+        };
+        let logger = Logger::new(dir.path().join("log").to_str().unwrap());
+        Fixture { dir, t, db: Mutex::new(db), logger }
+    }
+
+    impl Fixture {
+        /// Runs one writer over `msgs`; returns the destination content and the temporary files left
+        fn write(&self, msgs: Vec<Msg>) -> (String, usize) {
+            let shared = Shared::new(&self.t, &self.db, &self.logger, 1, 11);
             let (tx, rx) = unbounded();
-            tx.send(start(dest.to_str().unwrap())).unwrap();
-            tx.send(Msg::Data(b"new partial".to_vec())).unwrap();
-            if let Some(m) = tail {
-                tx.send(m).unwrap();
-            }
+            msgs.into_iter().for_each(|m| tx.send(m).unwrap());
             drop(tx);
-            let db = Arc::new(Mutex::new(Database::open(":memory:").unwrap()));
-            let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
-            run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
-            assert_eq!(fs::read_to_string(&dest).unwrap(), "old", "{}: previous file replaced", case);
-            assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "{}: temporary file left", case);
+            write_files(&shared, 0, rx);
+            assert!(shared.error.lock().unwrap().is_none(), "{:?}", shared.error.lock().unwrap());
+            let content = fs::read_to_string(self.t.dest_dir.join("a.bin")).unwrap();
+            (content, fs::read_dir(self.t.dest_dir.join(crate::utils::TMP_DIR)).unwrap().count())
+        }
+        fn start(&self) -> Msg {
+            Msg::Start {
+                source: self.t.source_dir.join("a.bin"),
+                dest: self.t.dest_dir.join("a.bin"),
+                atime: 1_600_000_000,
+                mtime: 1_500_000_000,
+            }
+        }
+        fn status(&self) -> (String, Option<String>) {
+            self.db
+                .lock()
+                .unwrap()
+                .conn
+                .query_row("SELECT status, last_error FROM files", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
         }
     }
 
     #[test]
+    fn test_writer_never_leaves_partial_file_under_final_name() {
+        let f = fixture();
+        // The reader failed mid-file (it handled the error): nothing replaced, nothing left
+        assert_eq!(f.write(vec![f.start(), Msg::Data(b"new ".to_vec()), Msg::Abort]), ("old".into(), 0));
+        assert_eq!(f.status().0, "pending");
+        // The reader stopped mid-file (channel closed): the same
+        let f = fixture();
+        assert_eq!(f.write(vec![f.start(), Msg::Data(b"new ".to_vec())]), ("old".into(), 0));
+        assert_eq!(f.status().0, "pending");
+    }
+
+    #[test]
     fn test_writer_completes_file_with_times() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("sub").join("out.bin");
-        let tmp_dir = dir.path().join("tmp");
-        fs::create_dir(&tmp_dir).unwrap();
-        let (tx, rx) = unbounded();
-        tx.send(start(dest.to_str().unwrap())).unwrap();
-        tx.send(Msg::Data(b"first ".to_vec())).unwrap();
-        tx.send(Msg::Data(b"second".to_vec())).unwrap();
-        tx.send(Msg::End("hash".into())).unwrap();
-        drop(tx);
-        let db = Arc::new(Mutex::new(Database::open(":memory:").unwrap()));
-        let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
-        run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
-        assert_eq!(fs::read_to_string(&dest).unwrap(), "first second");
-        let meta = fs::metadata(&dest).unwrap();
+        let f = fixture();
+        let msgs = vec![f.start(), Msg::Data(b"new ".to_vec()), Msg::Data(b"content".to_vec()), Msg::End("h".into())];
+        assert_eq!(f.write(msgs), ("new content".into(), 0));
+        let meta = fs::metadata(f.t.dest_dir.join("a.bin")).unwrap();
         assert_eq!(FileTime::from_last_modification_time(&meta).unix_seconds(), 1_500_000_000);
-        assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0);
+        assert_eq!(f.status(), ("synced".into(), None));
+    }
+
+    #[test]
+    fn test_failed_probe_marks_no_file_failed() {
+        // The source root is empty, as an unmounted share looks: the error is not the file's
+        let f = fixture();
+        fs::remove_file(f.t.source_dir.join("a.bin")).unwrap();
+        let shared = Shared::new(&f.t, &f.db, &f.logger, 1, 11);
+        shared.fail(&f.t.source_dir.join("a.bin"), &io::Error::from(io::ErrorKind::NotFound));
+        let err = shared.error.lock().unwrap().take().expect("run stopped").to_string();
+        assert!(err.contains("is empty"), "{}", err);
+        assert_eq!(f.status().0, "pending");
+        assert!(fs::read_to_string(f.dir.path().join("log")).unwrap().contains("WAIT attempt=1/1"));
+    }
+
+    #[test]
+    fn test_roots_that_stay_away_end_the_transfer_without_hanging() {
+        // More pending files than the channels hold, and a source root that reads as empty
+        let f = fixture();
+        fs::remove_file(f.t.source_dir.join("a.bin")).unwrap();
+        for i in 0..200 {
+            let path = f.t.source_dir.join(format!("f{}", i));
+            f.db.lock().unwrap().conn.execute(
+                "INSERT INTO files (source_path, dest_path, size, status) VALUES (?1, ?1, 1, 'pending')",
+                [path.to_str().unwrap()],
+            ).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = run_transfer(&f.t, &f.db, &f.logger);
+            let failed = f.db.lock().unwrap().failed_files().unwrap().len();
+            tx.send((result.map_err(|e| e.to_string()), failed)).unwrap();
+        });
+        let (result, failed) = rx.recv_timeout(Duration::from_secs(30)).expect("the transfer hung");
+        assert!(result.unwrap_err().contains("unavailable"));
+        assert_eq!(failed, 0, "an outage must not mark files failed");
+    }
+
+    #[test]
+    fn test_limiter_holds_total_rate_without_burst_after_pause() {
+        let limiter = Limiter::new(1_000_000, 100_000);
+        thread::sleep(Duration::from_millis(300)); // a pause must not build up credit
+        let start = Instant::now();
+        for _ in 0..6 {
+            limiter.take(100_000);
+        }
+        // 600 kB at 1 MB/s, less the 100 kB burst: at least 0.5 s
+        assert!(start.elapsed() >= Duration::from_millis(480), "{:?}", start.elapsed());
     }
 
     #[test]

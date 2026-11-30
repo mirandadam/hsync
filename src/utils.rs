@@ -7,9 +7,28 @@ use std::path::Path;
 /// Directory in the destination root where files are written before being renamed into place
 pub const TMP_DIR: &str = ".hsync-tmp";
 
+/// Empty file in the destination root that shows the destination share is mounted
+pub const MARKER: &str = ".hsync-dest";
+
+/// Checks that the source root lists at least one entry and that the destination root lists and
+/// holds the marker. An unmounted share is an empty, readable directory without the marker.
+pub fn probe(source: &Path, dest: &Path) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(source).map_err(|e| format!("source root {:?}: {}", source, e))?;
+    if entries.next().is_none() {
+        return Err(format!("source root {:?} is empty", source));
+    }
+    std::fs::read_dir(dest).map_err(|e| format!("destination root {:?}: {}", dest, e))?;
+    std::fs::symlink_metadata(dest.join(MARKER))
+        .map_err(|e| format!("destination marker {:?}: {}", dest.join(MARKER), e))?;
+    Ok(())
+}
+
 /// True for the tool's own entries in the destination root, which are not destination data
 pub fn is_reserved(relative: &Path) -> bool {
-    relative.components().next().is_some_and(|c| c.as_os_str() == TMP_DIR)
+    relative
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == TMP_DIR || c.as_os_str() == MARKER)
 }
 
 /// Parses a human-readable bandwidth string (e.g., "20M", "512K") into bytes per second.

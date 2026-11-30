@@ -9,8 +9,9 @@ use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::Sha256;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,19 +24,15 @@ pub enum HashAlgorithm {
     Blake2b,
 }
 
+/// What the reader sends the writer for each file, in order: Start, Data..., then End or Abort.
 #[derive(Debug)]
-pub struct Block {
-    pub data: Vec<u8>,
-    pub offset: u64,
-    pub dest_path: PathBuf,
-    pub source_path: PathBuf, // Needed for DB
-    pub atime: i64,
-    pub mtime: i64,
-    pub ctime: i64,
-    pub permissions: u32,
-    pub is_last_block: bool,
-    pub file_hash: Option<String>,
-    pub file_size: u64,
+pub enum Msg {
+    Start { source: PathBuf, dest: PathBuf, atime: i64, mtime: i64 },
+    Data(Vec<u8>),
+    /// The whole file was read; carries its hash
+    End(String),
+    /// The reader failed; the writer discards the file
+    Abort,
 }
 
 #[derive(Clone)]
@@ -129,15 +126,13 @@ fn format_duration(duration: Duration) -> String {
 /// Producer that reads files from the database backlog (pending files).
 pub fn run_producer(
     config: PipelineConfig,
-    sender: Sender<Block>,
+    sender: Sender<Msg>,
     db: std::sync::Arc<std::sync::Mutex<Database>>,
     logger: std::sync::Arc<Logger>,
 ) -> Result<()> {
     let mut total_bytes_sent = 0u64;
-    let mut files_transferred = 0u64;
     let transfer_start = Instant::now();
 
-    // Get pending files and total bytes from database
     let (pending_files, total_pending_bytes) = {
         let db_guard = db.lock().unwrap();
         (
@@ -171,260 +166,243 @@ pub fn run_producer(
             .template("{spinner:.green} {msg}\n[{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, ETA: {eta_formatted})")?
             .progress_chars("=>-"),
     );
+    let message = |index: usize, sent: u64, path: &std::path::Path| {
+        let elapsed = transfer_start.elapsed().as_secs_f64();
+        let eta = if sent > 0 && elapsed > 0.0 {
+            let rate = sent as f64 / elapsed;
+            let remaining = total_pending_bytes.saturating_sub(sent);
+            format!(" Backlog ETA: {}", format_duration(Duration::from_secs_f64(remaining as f64 / rate)))
+        } else {
+            String::new()
+        };
+        format!("[{}/{} Total: {}{}] {}", index, total_files, format_bytes(sent), eta, path.display())
+    };
 
-    for file_record in pending_files {
-        let source_path = PathBuf::from(&file_record.source_path);
-        let dest_path = PathBuf::from(&file_record.dest_path);
+    let mut buffer = vec![0u8; config.block_size];
+    for (index, file_record) in pending_files.into_iter().enumerate() {
+        let source = PathBuf::from(&file_record.source_path);
+        let relative_path = source.strip_prefix(&config.source_dir).unwrap_or(&source).to_path_buf();
 
-        // Compute relative path for display
-        let relative_path = source_path
-            .strip_prefix(&config.source_dir)
-            .unwrap_or(&source_path);
-
-        // Get fresh metadata from source (file may have changed since scan)
-        let metadata = match fs::metadata(&source_path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // File no longer exists in source - skip but don't remove from backlog
-                let _ = logger.log(&format!(
-                    "Skipping (source file no longer exists): {:?}",
-                    source_path
-                ));
-                continue;
-            }
+        // Open first, then read metadata from the handle: no gap between the check and the open
+        let mut file = match File::open(&source) {
+            Ok(f) => f,
             Err(e) => {
-                let _ = logger.log(&format!("Skipping (read error): {:?} - {}", source_path, e));
+                let reason = if e.kind() == std::io::ErrorKind::NotFound {
+                    "source file no longer exists".to_string()
+                } else {
+                    format!("open error - {}", e)
+                };
+                let _ = logger.log(&format!("Skipping ({}): {:?}", reason, source));
                 continue;
             }
         };
-
-        let mtime = FileTime::from_last_modification_time(&metadata).unix_seconds();
-        let atime = FileTime::from_last_access_time(&metadata).unix_seconds();
-        let ctime = mtime;
+        let metadata = file.metadata()?;
         let size = metadata.len();
 
-        #[cfg(unix)]
-        let permissions = std::os::unix::fs::MetadataExt::mode(&metadata);
-        #[cfg(not(unix))]
-        let permissions = 0u32;
-
-        // Reset progress bar for this file
         pb.set_length(size);
         pb.set_position(0);
+        pb.set_message(message(index + 1, total_bytes_sent, &relative_path));
 
-        // Calculate backlog ETA based on transfer rate so far
-        let backlog_eta = if total_bytes_sent > 0 {
-            let elapsed = transfer_start.elapsed();
-            let rate = total_bytes_sent as f64 / elapsed.as_secs_f64();
-            let remaining = total_pending_bytes.saturating_sub(total_bytes_sent);
-            if rate > 0.0 {
-                Some(Duration::from_secs_f64(remaining as f64 / rate))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        sender
+            .send(Msg::Start {
+                source: source.clone(),
+                dest: PathBuf::from(&file_record.dest_path),
+                atime: FileTime::from_last_access_time(&metadata).unix_seconds(),
+                mtime: FileTime::from_last_modification_time(&metadata).unix_seconds(),
+            })
+            .context("Failed to send block")?;
 
-        let eta_str = backlog_eta
-            .map(|d| format!(" Backlog ETA: {}", format_duration(d)))
-            .unwrap_or_default();
-
-        pb.set_message(format!(
-            "[{}/{} Total: {}{}] {}",
-            files_transferred + 1,
-            total_files,
-            format_bytes(total_bytes_sent),
-            eta_str,
-            relative_path.display()
-        ));
-
-        let mut file = match File::open(&source_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // File no longer exists - skip but don't remove from backlog
-                let _ = logger.log(&format!(
-                    "Skipping (source file no longer exists): {:?}",
-                    source_path
-                ));
-                continue;
-            }
-            Err(e) => {
-                let _ = logger.log(&format!("Skipping (open error): {:?} - {}", source_path, e));
-                continue;
-            }
-        };
         let mut hasher = create_hasher(config.hash_algo);
-        let mut offset = 0u64;
         let mut file_bytes_sent = 0u64;
-        let mut buffer = vec![0u8; config.block_size];
-
         loop {
-            let bytes_read = file.read(&mut buffer)?;
+            let bytes_read = match file.read(&mut buffer) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = sender.send(Msg::Abort);
+                    return Err(e).with_context(|| format!("Read error: {:?}", source));
+                }
+            };
             if bytes_read == 0 {
-                // Handle empty file case
-                if size == 0 {
-                    let block = Block {
-                        data: vec![],
-                        offset: 0,
-                        dest_path: dest_path.clone(),
-                        source_path: source_path.clone(),
-                        atime,
-                        mtime,
-                        ctime,
-                        permissions,
-                        is_last_block: true,
-                        file_hash: Some(hasher.finalize_hex()),
-                        file_size: 0,
-                    };
-                    sender.send(block).context("Failed to send block")?;
-                }
                 break;
             }
-
-            let chunk_data = buffer[0..bytes_read].to_vec();
-            hasher.update(&chunk_data);
-
-            let is_last = (offset + bytes_read as u64) == size;
-            let file_hash = if is_last {
-                Some(hasher.finalize_hex())
-            } else {
-                None
-            };
-
-            let block = Block {
-                data: chunk_data,
-                offset,
-                dest_path: dest_path.clone(),
-                source_path: source_path.clone(),
-                atime,
-                mtime,
-                ctime,
-                permissions,
-                is_last_block: is_last,
-                file_hash,
-                file_size: size,
-            };
-
-            // Send block first - this may block due to backpressure from the
-            // bandwidth-limited consumer. Update progress only after send
-            // completes so the displayed rate reflects the actual throttled speed.
-            sender.send(block).context("Failed to send block")?;
-            offset += bytes_read as u64;
-
-            total_bytes_sent += bytes_read as u64;
+            hasher.update(&buffer[..bytes_read]);
+            // Send may block on backpressure from the bandwidth-limited writer
+            sender
+                .send(Msg::Data(buffer[..bytes_read].to_vec()))
+                .context("Failed to send block")?;
             file_bytes_sent += bytes_read as u64;
-
+            total_bytes_sent += bytes_read as u64;
             pb.set_position(file_bytes_sent);
-
-            // Update backlog ETA during transfer
-            let backlog_eta = {
-                let elapsed = transfer_start.elapsed();
-                let rate = total_bytes_sent as f64 / elapsed.as_secs_f64();
-                let remaining = total_pending_bytes.saturating_sub(total_bytes_sent);
-                if rate > 0.0 {
-                    Some(Duration::from_secs_f64(remaining as f64 / rate))
-                } else {
-                    None
-                }
-            };
-
-            let eta_str = backlog_eta
-                .map(|d| format!(" Backlog ETA: {}", format_duration(d)))
-                .unwrap_or_default();
-
-            pb.set_message(format!(
-                "[{}/{} Total: {}{}] {}",
-                files_transferred + 1,
-                total_files,
-                format_bytes(total_bytes_sent),
-                eta_str,
-                relative_path.display()
-            ));
-
-            if is_last {
-                break;
-            }
+            pb.set_message(message(index + 1, total_bytes_sent, &relative_path));
         }
 
-        files_transferred += 1;
+        // A file that changed size while being read is not a consistent copy
+        if file_bytes_sent != size {
+            sender.send(Msg::Abort).context("Failed to send block")?;
+            let _ = logger.log(&format!(
+                "Skipping (size changed during read, {} -> {} bytes): {:?}",
+                size, file_bytes_sent, source
+            ));
+            continue;
+        }
+        sender
+            .send(Msg::End(hasher.finalize_hex()))
+            .context("Failed to send block")?;
     }
 
-    pb.finish_with_message(format!(
-        "Finished. {} files transferred, {}",
-        files_transferred,
-        format_bytes(total_bytes_sent)
-    ));
+    pb.finish_with_message(format!("Finished. {}", format_bytes(total_bytes_sent)));
     Ok(())
 }
 
+/// A file being written: the open temporary file and where it goes when complete.
+struct OpenFile {
+    file: File,
+    tmp: PathBuf,
+    source: PathBuf,
+    dest: PathBuf,
+    atime: i64,
+    mtime: i64,
+}
+
+/// Writer: each file goes to a temporary file in `tmp_dir`, kept open from first to last block,
+/// and is renamed to its destination only after it is flushed to the server and closed.
 pub fn run_consumer(
-    receiver: Receiver<Block>,
+    receiver: Receiver<Msg>,
+    tmp_dir: PathBuf,
     db: std::sync::Arc<std::sync::Mutex<Database>>,
     logger: std::sync::Arc<Logger>,
     bw_limit: Option<u64>,
 ) -> Result<()> {
     let start_time = Instant::now();
     let mut total_bytes_written = 0u64;
+    let mut current: Option<OpenFile> = None;
+    let mut counter = 0u64;
 
-    while let Ok(block) = receiver.recv() {
-        if let Some(parent) = block.dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let mut options = OpenOptions::new();
-        options.write(true).create(true);
-
-        // Truncate if writing from the beginning (new file or overwrite)
-        if block.offset == 0 {
-            options.truncate(true);
-        }
-
-        let mut file = options.open(&block.dest_path)?;
-
-        file.seek(SeekFrom::Start(block.offset))?;
-        file.write_all(&block.data)?;
-
-        // Rate Limiting on the write side to enable full-duplex streaming
-        let bytes_written = block.data.len() as u64;
-        total_bytes_written += bytes_written;
-        if let Some(limit) = bw_limit {
-            let expected_duration =
-                Duration::from_secs_f64(total_bytes_written as f64 / limit as f64);
-            let elapsed = start_time.elapsed();
-            if expected_duration > elapsed {
-                thread::sleep(expected_duration - elapsed);
+    let result = (|| -> Result<()> {
+        while let Ok(msg) = receiver.recv() {
+            match msg {
+                Msg::Start { source, dest, atime, mtime } => {
+                    counter += 1;
+                    let tmp = tmp_dir.join(format!("{}.tmp", counter));
+                    let file = File::create(&tmp).with_context(|| format!("Create {:?}", tmp))?;
+                    current = Some(OpenFile { file, tmp, source, dest, atime, mtime });
+                }
+                Msg::Data(data) => {
+                    let open = current.as_mut().context("Data block without a file")?;
+                    open.file.write_all(&data).with_context(|| format!("Write {:?}", open.tmp))?;
+                    // Rate limiting on the write side to enable full-duplex streaming
+                    total_bytes_written += data.len() as u64;
+                    if let Some(limit) = bw_limit {
+                        let expected = Duration::from_secs_f64(total_bytes_written as f64 / limit as f64);
+                        let elapsed = start_time.elapsed();
+                        if expected > elapsed {
+                            thread::sleep(expected - elapsed);
+                        }
+                    }
+                }
+                Msg::End(hash) => {
+                    let open = current.take().context("End without a file")?;
+                    let (tmp, source, dest) = (open.tmp.clone(), open.source.clone(), open.dest.clone());
+                    if let Err(e) = finish_file(open) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e.context(format!("Finishing {:?}", dest)));
+                    }
+                    db.lock().unwrap().mark_synced(source.to_str().unwrap(), &hash)?;
+                    logger.log(&format!("Transferred: {:?} -> {:?} (Hash: {})", source, dest, hash))?;
+                }
+                Msg::Abort => {
+                    if let Some(open) = current.take() {
+                        drop(open.file);
+                        let _ = fs::remove_file(&open.tmp);
+                    }
+                }
             }
         }
+        Ok(())
+    })();
 
-        if block.is_last_block {
-            // Metadata Sync
-            let mtime = FileTime::from_unix_time(block.mtime, 0);
-            let atime = FileTime::from_unix_time(block.atime, 0);
-            set_file_times(&block.dest_path, atime, mtime)?;
-
-            // Persistence - mark as synced with hash
-            let db_guard = db.lock().unwrap();
-            db_guard.mark_synced(
-                block.source_path.to_str().unwrap(),
-                block.file_hash.as_deref().unwrap_or(""),
-            )?;
-
-            // Audit
-            logger.log(&format!(
-                "Transferred: {:?} -> {:?} (Hash: {})",
-                block.source_path,
-                block.dest_path,
-                block.file_hash.as_deref().unwrap_or("?")
-            ))?;
-        }
+    // On error, or if the reader stopped mid-file, the partial temporary file is removed
+    if let Some(open) = current.take() {
+        drop(open.file);
+        let _ = fs::remove_file(&open.tmp);
     }
+    result
+}
+
+/// Flushes and closes the temporary file (checking both), sets its times, then renames it into place.
+fn finish_file(open: OpenFile) -> Result<()> {
+    open.file.sync_all().context("fsync")?;
+    let fd = open.file.into_raw_fd();
+    // SAFETY: fd comes from into_raw_fd and is closed exactly once here
+    if unsafe { libc::close(fd) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("close");
+    }
+    set_file_times(
+        &open.tmp,
+        FileTime::from_unix_time(open.atime, 0),
+        FileTime::from_unix_time(open.mtime, 0),
+    )
+    .context("set times")?;
+    if let Some(parent) = open.dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&open.tmp, &open.dest).context("rename")?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_channel::unbounded;
+    use std::sync::{Arc, Mutex};
+
+    fn start(dir_hint: &str) -> Msg {
+        Msg::Start { source: PathBuf::from("/src/out.bin"), dest: PathBuf::from(dir_hint), atime: 1_600_000_000, mtime: 1_500_000_000 }
+    }
+
+    #[test]
+    fn test_writer_never_leaves_partial_file_under_final_name() {
+        for (case, tail) in [("abort", Some(Msg::Abort)), ("reader stopped mid-file", None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("out.bin");
+            fs::write(&dest, "old").unwrap();
+            let tmp_dir = dir.path().join("tmp");
+            fs::create_dir(&tmp_dir).unwrap();
+            let (tx, rx) = unbounded();
+            tx.send(start(dest.to_str().unwrap())).unwrap();
+            tx.send(Msg::Data(b"new partial".to_vec())).unwrap();
+            if let Some(m) = tail {
+                tx.send(m).unwrap();
+            }
+            drop(tx);
+            let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+            let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
+            run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
+            assert_eq!(fs::read_to_string(&dest).unwrap(), "old", "{}: previous file replaced", case);
+            assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0, "{}: temporary file left", case);
+        }
+    }
+
+    #[test]
+    fn test_writer_completes_file_with_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("sub").join("out.bin");
+        let tmp_dir = dir.path().join("tmp");
+        fs::create_dir(&tmp_dir).unwrap();
+        let (tx, rx) = unbounded();
+        tx.send(start(dest.to_str().unwrap())).unwrap();
+        tx.send(Msg::Data(b"first ".to_vec())).unwrap();
+        tx.send(Msg::Data(b"second".to_vec())).unwrap();
+        tx.send(Msg::End("hash".into())).unwrap();
+        drop(tx);
+        let db = Arc::new(Mutex::new(Database::new(":memory:").unwrap()));
+        let logger = Arc::new(Logger::new(dir.path().join("log").to_str().unwrap()));
+        run_consumer(rx, tmp_dir.clone(), db, logger, None).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "first second");
+        let meta = fs::metadata(&dest).unwrap();
+        assert_eq!(FileTime::from_last_modification_time(&meta).unix_seconds(), 1_500_000_000);
+        assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0);
+    }
 
     #[test]
     fn test_create_hasher() {

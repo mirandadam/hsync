@@ -1,5 +1,5 @@
 use crate::pipeline::PipelineConfig;
-use crate::utils::Logger;
+use crate::utils::{is_reserved, Logger};
 use anyhow::{bail, Result};
 use std::fs;
 use std::io::ErrorKind;
@@ -20,7 +20,10 @@ pub fn run_cleanup(config: &PipelineConfig, logger: &Logger, scan_errors: Option
     println!("Starting cleanup phase...");
     let mut deleted_count = 0;
 
-    for entry in WalkDir::new(&config.dest_dir) {
+    let walk = WalkDir::new(&config.dest_dir).into_iter().filter_entry(|e| {
+        !is_reserved(e.path().strip_prefix(&config.dest_dir).unwrap_or(e.path()))
+    });
+    for entry in walk {
         let entry = entry?;
         if entry.file_type().is_dir() {
             continue;

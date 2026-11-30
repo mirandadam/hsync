@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use cleanup::run_cleanup;
 use db::Database;
-use pipeline::{run_consumer, run_producer, Block, HashAlgorithm, PipelineConfig};
+use pipeline::{run_consumer, run_producer, HashAlgorithm, Msg, PipelineConfig};
 use scan::run_scan;
-use utils::{parse_bandwidth, Logger};
+use utils::{parse_bandwidth, Logger, TMP_DIR};
 
 #[derive(Parser, Debug, Clone)]
 #[command(author, version, about, long_about = None)]
@@ -141,6 +141,11 @@ pub fn run(args: Args) -> Result<()> {
         block_size,
     };
 
+    // Temporary files left by an interrupted run are partial copies; start from an empty directory
+    let tmp_dir = args.dest.join(TMP_DIR);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)?;
+
     let mut last_error: Option<anyhow::Error> = None;
 
     for attempt in 1..=args.retry_attempts {
@@ -172,7 +177,7 @@ pub fn run(args: Args) -> Result<()> {
             thread::sleep(Duration::from_secs(args.retry_interval_seconds));
         }
 
-        let (sender, receiver) = bounded::<Block>(queue_capacity);
+        let (sender, receiver) = bounded::<Msg>(queue_capacity);
 
         let producer_db = db.clone();
         let producer_logger = logger.clone();
@@ -184,8 +189,9 @@ pub fn run(args: Args) -> Result<()> {
         let consumer_db = db.clone();
         let consumer_logger = logger.clone();
         let bw_limit = config.bw_limit;
+        let tmp_dir = config.dest_dir.join(TMP_DIR);
         let consumer_handle = thread::spawn(move || -> Result<()> {
-            run_consumer(receiver, consumer_db, consumer_logger, bw_limit)
+            run_consumer(receiver, tmp_dir, consumer_db, consumer_logger, bw_limit)
         });
 
         let producer_result = producer_handle.join().unwrap();

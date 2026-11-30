@@ -4,7 +4,7 @@
 //! that need to be transferred.
 
 use crate::db::{Database, FileStatus};
-use crate::utils::format_bytes;
+use crate::utils::{format_bytes, is_reserved};
 use anyhow::Result;
 use filetime::FileTime;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -106,7 +106,10 @@ fn scan_destination(dest_dir: &PathBuf, pb: &ProgressBar) -> Result<(Destination
     let mut count = 0u64;
     let mut total_size = 0u64;
 
-    for entry in WalkDir::new(dest_dir) {
+    let walk = WalkDir::new(dest_dir)
+        .into_iter()
+        .filter_entry(|e| !is_reserved(e.path().strip_prefix(dest_dir).unwrap_or(e.path())));
+    for entry in walk {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue, // Skip inaccessible entries

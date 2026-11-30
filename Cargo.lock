@@ -499,6 +499,7 @@ dependencies = [
  "filetime",
  "hex",
  "indicatif",
+ "libc",
  "md-5",
  "rusqlite",
  "sha-1",

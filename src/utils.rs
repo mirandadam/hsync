@@ -2,6 +2,15 @@ use anyhow::{anyhow, Result};
 use chrono::Local;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::Path;
+
+/// Directory in the destination root where files are written before being renamed into place
+pub const TMP_DIR: &str = ".hsync-tmp";
+
+/// True for the tool's own entries in the destination root, which are not destination data
+pub fn is_reserved(relative: &Path) -> bool {
+    relative.components().next().is_some_and(|c| c.as_os_str() == TMP_DIR)
+}
 
 /// Parses a human-readable bandwidth string (e.g., "20M", "512K") into bytes per second.
 /// Supports suffixes: K/k (1024), M/m (1024²), G/g (1024³). No suffix means bytes.
